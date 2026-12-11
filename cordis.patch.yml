@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-beach-terminal-kb
+      name: dsh-beach-terminal-kb
+      config:
+        # 默认库源留空：插件走空态，用户在界面左下角「换源」或运行时写 .kb-source.json 指定自己的库。
+        # 机器专属绝对路径不要写在这里（随仓库分发会失效）。
+        kbRoot: ''

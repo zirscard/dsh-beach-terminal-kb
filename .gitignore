@@ -1,0 +1,8 @@
+node_modules/
+.DS_Store
+*.log
+.cordis/
+.kb-source.json
+.kb-annotations.json
+.kb-baseline.json
+.kb-prefs.json

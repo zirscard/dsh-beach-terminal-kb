@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Beach Terminal · Knowledge base viewer",
+    "description": "Death Stranding 2 styled local knowledge-base browser: domain navigation, entry tree, detail panel and annotation layer. The Posture view deep-scans the whole library and buckets defects by (probe scope x known markings) to surface what the rectification probe never dug into.",
+    "detail": "docs/DETAIL.md"
+  }
+}

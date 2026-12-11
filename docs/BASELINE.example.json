@@ -1,0 +1,35 @@
+{
+  "_comment": "基线配置示例（复制为插件目录下的 .kb-baseline.json 后按自己的库改）。缺这份文件时插件照常工作，只是不做「探针对照」，所有缺陷落在「无基线」象限。基线不入版本库（.gitignore），因此每台机器都要按自己的库配一份。下面的目录名是通用形状的示例，请整体换成你自己的。",
+  "scan": {
+    "_comment": "includeHidden：显式打开点目录（笔记/票卡/记忆）；exclude：缓存与工作树不是知识条目；archiveRoots/generatedRoots/vendorRoots：把「不该现在修」的区域单列。",
+    "includeHidden": [".notes"],
+    "exclude": [".cache", ".worktrees"],
+    "archiveRoots": ["_archive"],
+    "generatedRoots": ["_generated"],
+    "vendorRoots": ["vendor", "_deps"]
+  },
+  "probe": {
+    "_comment": "scope = 探针声明会看的目录（照抄探针规程的白名单）；reports = 探针自己的产物；markingSources = 既有标记（票卡）。三者合起来决定「探针已知」。",
+    "name": "我的工作区每日缺陷巡检",
+    "scope": ["core", "docs", "reports"],
+    "reports": ["reports/defect-sweep-*.md"],
+    "markingSources": ["issues/*.md"]
+  },
+  "families": {
+    "placeholder": {
+      "_comment": "patterns 是正则源码（逗号分隔的 alternatives）。默认只收「未填标记」；「待办」「占位」是状态名/描述词，别收。caseSensitive=false 会把 todo 这类合法枚举值也算进去。",
+      "patterns": ["TODO|FIXME|TBD|待补|待完善|待补充"],
+      "caseSensitive": true,
+      "severity": "medium",
+      "why": "字段值位仍是占位串 ⇒ 结论未落地，但下游读到的是假值。",
+      "action": "补真值；确实拿不到就显式写「缺失原因 + 谁负责」。"
+    },
+    "broken-links": {
+      "_comment": "allowSpaceTargets=true 时，带空格的 wikilink 目标只要像文件名也算条目名（默认 false，因为多数库的 [[..]] 是 OCR 表格引用）。",
+      "allowSpaceTargets": false
+    }
+  },
+  "markings": [
+    { "path": "示例：某个已知未修的条目路径", "family": "relative-dead", "state": "open", "note": "人工登记，探针已知" }
+  ]
+}

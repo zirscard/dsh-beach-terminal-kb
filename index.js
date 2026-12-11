@@ -1,0 +1,1893 @@
+/**
+ * 冥滩终端 · 知识库查看器 —— Host half.
+ *
+ * 数据层通用化：不硬编码任何领域/条目定义。插件只做「扫描本地库 → 装载」：
+ * 从 kbRoot（Config 注入，可在运行时换源）递归扫描受支持的文件，把
+ * 「顶层目录 = 域、子目录 = 树节点、文件 = 条目」动态生成知识结构。
+ *
+ * 大库友好：列表只读文件前 PREVIEW_BYTES 字节提取标题/摘要，正文按需单读。
+ * 更新状态：条目带 git 工作区状态。
+ * 标注：正文高亮 + 评论持久化到 .kb-annotations.json（不改知识库文件）。
+ * 巡检：探查缺陷（空文件/占位/断链/相对路径死链）flag + 对「非缺陷能收敛」
+ * 的发现（孤立/陈旧/标题不一致）自动评论（origin=auto，同样不改原文）。
+ * 引用：[[wikilink]] 反向链接（backlinks）。
+ */
+
+import { readFile, readdir, stat, open } from 'node:fs/promises'
+import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs'
+import { join, relative, basename, sep, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
+
+const execFileP = promisify(execFile)
+
+/** 知识条目状态：synced = 已连接（来自磁盘）。 */
+const STATUS = Object.freeze({ synced: 'synced', unsynced: 'unsynced' })
+
+/** 视为知识条目的文件扩展名（可自行增补）。 */
+const SUPPORTED_EXT = ['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.yaml', '.yml']
+
+/** 可能携带 [[wikilink]] 的文件类型（建引用索引时读全文）。 */
+const WIKI_EXT = ['.md', '.markdown', '.txt']
+
+/** 列表页读前 N 字节提取标题/摘要（不读全文）。 */
+const PREVIEW_BYTES = 8192
+
+/** git 状态缓存有效期。 */
+const GIT_TTL = 5000
+
+/** 引用索引缓存有效期。 */
+const WIKI_TTL = 60000
+
+/** 陈旧判定：超过 N 个月未更新。 */
+const STALE_MONTHS = 12
+
+/** 插件目录（软链会解析到真实路径），换源/标注状态文件放在这里。 */
+let PLUGIN_DIR
+try {
+  PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+} catch {
+  PLUGIN_DIR = process.cwd()
+}
+const STATE_FILE = join(PLUGIN_DIR, '.kb-source.json')
+const ANNOTATIONS_FILE = join(PLUGIN_DIR, '.kb-annotations.json')
+const BASELINE_FILE = join(PLUGIN_DIR, '.kb-baseline.json')
+/** 界面偏好（如详情面板宽度）：存在插件目录里 ⇒ 不受浏览器 origin/端口变化影响。 */
+const PREFS_FILE = join(PLUGIN_DIR, '.kb-prefs.json')
+
+/** 深度扫描上限：超过此大小的文件只登记不读（沉默即无知，必须报 skipped）。 */
+const DEEP_READ_MAX = 2 * 1024 * 1024
+
+/** 自动评论单次写入上限：超过就计数上报（不静默截断）。 */
+const AUTO_COMMENT_CAP = 200
+
+/** 默认排除的目录（缓存 / 工作树 / 版本库产物，不是知识条目）。 */
+const DEFAULT_EXCLUDE = ['.git', 'node_modules', '__pycache__', '.pytest_cache', '.ocr_cache', '.agents', '.dsh-lab', '.v1-work']
+
+/** 默认不做「点目录」扫描；可由基线配置显式打开（如 .scratch 的票卡、.rsi 的记忆）。 */
+const DEFAULT_INCLUDE_HIDDEN = []
+
+/** 缺陷族默认解释（why=为什么算缺陷、action=建议动作）。基线配置可覆盖。 */
+const FAMILY_META = Object.freeze({
+  empty: {
+    label: '空文件',
+    severity: 'high',
+    why: '条目 0 字节：要么内容被清空，要么生成器没落盘 —— 读它的人会拿到空信息。',
+    action: '重跑生产者；若确实是「故意留空」，改名移出可扫目录并在索引里说明。',
+  },
+  placeholder: {
+    label: '占位串',
+    severity: 'medium',
+    why: '字段值位仍是 TODO/待补/占位 ⇒ 结论未落地，但下游读到的是假值。',
+    action: '补真值；确实拿不到就显式写「缺失原因 + 谁负责」，不要留占位串。',
+  },
+  'broken-links': {
+    label: '断链',
+    severity: 'high',
+    why: '[[wikilink]] 指向库内不存在的条目 ⇒ 引用链断裂，读者点不过去。',
+    action: '修目标名或补建目标条目；同名多份时先确认指向哪一份。',
+  },
+  'relative-dead': {
+    label: '相对路径死链',
+    severity: 'high',
+    why: 'Markdown 相对链接指向不存在的文件 ⇒ 证据链在这一环断掉。',
+    action: '按文件所在目录校正路径；跨库引用改成库内绝对相对路径。',
+  },
+  'json-parse': {
+    label: 'JSON 不可解析',
+    severity: 'high',
+    why: 'JSON 条目解析失败 ⇒ 机器侧读不到，这条等于不存在。',
+    action: '用解析器定位报错行修复；确为片段文件就改扩展名。',
+  },
+})
+
+/** 象限：缺陷与「探针」的关系（探针 = 工作区缺陷巡检这类整改探针）。 */
+const QUADRANT = Object.freeze({
+  blind: 'probe-blind',       // 探针视野外且未被登记 ⇒ 探针没深入过
+  missed: 'probe-missed',     // 探针视野内但未被登记 ⇒ 探针漏了
+  known: 'probe-known',       // 已被探针登记
+  nobase: 'no-baseline',      // 无可比基线（未配置探针视野）
+})
+
+/** 区域（zone）：决定「这条缺陷该不该现在修」。 */
+const ZONE = Object.freeze({ active: 'active', archive: 'archive', generated: 'generated', vendor: 'vendor', scratch: 'scratch' })
+
+function isSupported(name) {
+  const lower = name.toLowerCase()
+  return SUPPORTED_EXT.some(ext => lower.endsWith(ext))
+}
+
+function isWiki(name) {
+  const lower = name.toLowerCase()
+  return WIKI_EXT.some(ext => lower.endsWith(ext))
+}
+
+// ---------------------------------------------------------------------------
+// 基线配置（.kb-baseline.json）—— 探针视野 / 既有标记 / 扫描区域 / 缺陷族解释
+// ---------------------------------------------------------------------------
+
+/**
+ * 基线配置 = 「跟谁比」的契约。
+ * - scan:     扫描区域（点目录开关、排除目录、归档/生成物区）
+ * - probe:    整改探针的视野（scope）与它自己的产物（reports）⇒ 用来算「探针没深入」
+ * - markings: 人/探针留下的既有标记（路径 + 状态）⇒ 用来算「探针已知」
+ * - families: 缺陷族解释覆盖（why/action/severity）
+ * 缺文件时全部退化为「无基线」，插件仍可用（只报告事实，不下结论）。
+ */
+function loadBaseline() {
+  const base = {
+    scan: {
+      includeHidden: DEFAULT_INCLUDE_HIDDEN,
+      exclude: DEFAULT_EXCLUDE,
+      archiveRoots: [],
+      generatedRoots: [],
+      vendorRoots: ['vendor', '_deps'],
+    },
+    probe: { name: '', scope: [], reports: [] },
+    families: {},
+    markings: [],
+  }
+  try {
+    if (!existsSync(BASELINE_FILE)) return base
+    const raw = JSON.parse(readFileSync(BASELINE_FILE, 'utf8'))
+    if (!raw || typeof raw !== 'object') return base
+    if (raw.scan && typeof raw.scan === 'object') {
+      if (Array.isArray(raw.scan.includeHidden)) base.scan.includeHidden = raw.scan.includeHidden.filter(x => typeof x === 'string')
+      if (Array.isArray(raw.scan.exclude)) base.scan.exclude = [...new Set([...base.scan.exclude, ...raw.scan.exclude.filter(x => typeof x === 'string')])]
+      if (Array.isArray(raw.scan.archiveRoots)) base.scan.archiveRoots = raw.scan.archiveRoots
+      if (Array.isArray(raw.scan.generatedRoots)) base.scan.generatedRoots = raw.scan.generatedRoots
+      if (Array.isArray(raw.scan.vendorRoots)) base.scan.vendorRoots = raw.scan.vendorRoots.filter(x => typeof x === 'string')
+    }
+    if (raw.probe && typeof raw.probe === 'object') {
+      if (typeof raw.probe.name === 'string') base.probe.name = raw.probe.name
+      if (Array.isArray(raw.probe.scope)) base.probe.scope = raw.probe.scope.filter(x => typeof x === 'string')
+      if (Array.isArray(raw.probe.reports)) base.probe.reports = raw.probe.reports.filter(x => typeof x === 'string')
+      if (Array.isArray(raw.probe.markingSources)) base.probe.markingSources = raw.probe.markingSources.filter(x => typeof x === 'string')
+    }
+    if (raw.families && typeof raw.families === 'object') base.families = raw.families
+    if (Array.isArray(raw.markings)) base.markings = raw.markings
+  } catch {
+    /* 损坏的基线文件按「无基线」处理，不阻塞扫描 */
+  }
+  return base
+}
+
+/** 写回基线文件（保留未识别的顶层键，只改本次改动的段）。 */
+function saveBaseline(next) {
+  try {
+    let raw = {}
+    if (existsSync(BASELINE_FILE)) {
+      try {
+        const parsed = JSON.parse(readFileSync(BASELINE_FILE, 'utf8'))
+        if (parsed && typeof parsed === 'object') raw = parsed
+      } catch { raw = {} }
+    }
+    raw.scan = next.scan
+    raw.probe = next.probe
+    raw.families = next.families
+    raw.markings = next.markings
+    writeFileSync(BASELINE_FILE, JSON.stringify(raw, null, 2))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 读界面偏好（只读；不存在或损坏都返回空对象）。 */
+function loadPrefs() {
+  try {
+    if (!existsSync(PREFS_FILE)) return {}
+    const raw = JSON.parse(readFileSync(PREFS_FILE, 'utf8'))
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+/** 写界面偏好（只写插件目录，不碰知识库原文）。 */
+function savePrefs(patch) {
+  try {
+    const next = { ...loadPrefs(), ...patch }
+    writeFileSync(PREFS_FILE, JSON.stringify(next, null, 2))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 缺陷族的解释（基线覆盖优先）。 */function familyMeta(family, cfg) {
+  const over = cfg?.families?.[family]
+  return { ...(FAMILY_META[family] || { label: family, severity: 'medium', why: '未登记的缺陷族。', action: '先人工确认。' }), ...(over || {}) }
+}
+
+/** 域口径：顶层目录 = 域；根目录散落文件归入「根目录」域（与 scanTopLevel 一致）。 */
+function domainOfId(id) {
+  const parts = id.split('/')
+  return parts.length > 1 ? parts[0] : '__root__'
+}
+
+/** 路径落在哪个区域。 */
+function zoneOf(id, cfg) {
+  const parts = id.split('/')
+  const top = parts[0]
+  if (cfg.scan.archiveRoots.includes(top)) return ZONE.archive
+  if (cfg.scan.generatedRoots.includes(top)) return ZONE.generated
+  if (cfg.scan.vendorRoots.some(v => parts.includes(v))) return ZONE.vendor
+  if (top.startsWith('.')) return ZONE.scratch
+  return ZONE.active
+}
+
+/** 路径是否在探针视野内。 */
+function inProbeScope(id, scope) {
+  if (!scope || scope.length === 0) return null
+  return scope.some(s => id === s || id.startsWith(s + '/'))
+}
+
+/** 把 glob 模式编译成匹配器（支持任意位置的 * 与 ?）。 */
+function globMatcher(pattern) {
+  const src = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+  let re = null
+  try { re = new RegExp('^' + src + '$') } catch { re = null }
+  if (!re) return () => false
+  return id => re.test(id)
+}
+
+/** glob 模式下「含通配符之前的那个目录」= 列举范围。 */
+function globDir(pattern) {
+  const star = pattern.indexOf('*')
+  if (star === -1) return dirname(pattern)
+  const cut = pattern.lastIndexOf('/', star)
+  return cut === -1 ? '' : pattern.slice(0, cut)
+}
+
+/**
+ * 抽「路径式 token」：从探针产物里回收它提过的路径。
+ * 目的是回答「探针有没有提过这条」，不是精确解析 —— 路径式 token 足够，
+ * 且宁可多收（多收只会让「已知」偏保守，不会漏报）。
+ */
+function extractPathTokens(text) {
+  const out = new Set()
+  const re = /[\u4e00-\u9fa5A-Za-z0-9_.\-]+(?:\/[\u4e00-\u9fa5A-Za-z0-9_.\-]+)+/g
+  let m
+  while ((m = re.exec(text))) {
+    let t = m[0].replace(/[.,;:)\]}]+$/, '')
+    t = t.replace(/:\d+$/, '')
+    if (t.length < 4) continue
+    if (!/[\u4e00-\u9fa5A-Za-z]/.test(t)) continue
+    out.add(t)
+  }
+  return out
+}
+
+/** 已知路径集合：探针产物提及 + 人工标记。 */
+function buildKnownSet(kbRoot, cfg) {
+  const known = new Set()
+  const sources = []
+  const reportSources = []
+  const markingSources = []
+  for (const pattern of cfg.probe.reports || []) {
+    const match = globMatcher(pattern)
+    const wildcard = pattern.includes('*')
+    const ids = []
+    if (wildcard) {
+      const dir = globDir(pattern)
+      let entries = []
+      try { entries = readdirSync(join(kbRoot, dir)) } catch { entries = [] }
+      for (const name of entries) {
+        const id = join(dir, name).split(sep).join('/')
+        if (match(id)) ids.push(id)
+      }
+    } else {
+      ids.push(pattern)
+    }
+    for (const id of ids) {
+      let text = ''
+      try { text = readFileSync(join(kbRoot, id), 'utf8') } catch { continue }
+      const tokens = extractPathTokens(text)
+      for (const t of tokens) known.add(t)
+      sources.push(id)
+      reportSources.push(id)
+    }
+  }
+  for (const m of cfg.markings || []) {
+    if (!m || typeof m.path !== 'string' || !m.path) continue
+    known.add(m.path.replace(/^\.\//, '').replace(/:\d+$/, ''))
+  }
+  // 既有标记源（票卡 / 人工登记）：它们引用过的路径也算「已知」
+  for (const pattern of cfg.probe.markingSources || []) {
+    const match = globMatcher(pattern)
+    const wildcard = pattern.includes('*')
+    const ids = []
+    if (wildcard) {
+      const dir = globDir(pattern)
+      let entries = []
+      try { entries = readdirSync(join(kbRoot, dir)) } catch { entries = [] }
+      for (const name of entries) {
+        const id = join(dir, name).split(sep).join('/')
+        if (match(id)) ids.push(id)
+      }
+    } else {
+      ids.push(pattern)
+    }
+    for (const id of ids) {
+      let text = ''
+      try { text = readFileSync(join(kbRoot, id), 'utf8') } catch { continue }
+      for (const t of extractPathTokens(text)) known.add(t)
+      sources.push(id)
+      markingSources.push(id)
+    }
+  }
+  return { known, sources, reportSources, markingSources }
+}
+/** 某条缺陷路径是否「探针已知」（精确命中或以已知 token 结尾）。 */
+function isKnownPath(id, known) {
+  if (known.has(id)) return true
+  for (const k of known) {
+    if (id.endsWith('/' + k)) return true
+  }
+  return false
+}
+
+/** 去除 HTML 标签，得到纯文本。 */
+function stripHtml(html) {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/** 从 Markdown 提取标题与摘要（首段）。 */
+function extractFromMd(text) {
+  const lines = text.split('\n')
+  let title = ''
+  let firstPara = ''
+  let inCode = false
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!title && /^#\s+/.test(line)) { title = line.replace(/^#\s+/, '').trim(); continue }
+    if (line.startsWith('```')) { inCode = !inCode; continue }
+    if (inCode || line.length === 0) continue
+    if (/^#+/.test(line) || /^[-*]\s/.test(line) || /^[-*_]{3,}$/.test(line) || /^\|/.test(line) || /^>/.test(line)) continue
+    if (!firstPara) firstPara = line
+  }
+  return { title, summary: firstPara.slice(0, 140) }
+}
+
+/** 从 HTML 提取标题与摘要（h1 + lede/首段）。 */
+function extractFromHtml(html) {
+  const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)
+  const title = h1 ? stripHtml(h1[1]) : (html.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '').trim()
+  const lede = html.match(/<p[^>]*class="[^"]*lede[^"]*"[^>]*>([\s\S]*?)<\/p>/i)
+  const text = stripHtml(html)
+  const summary = (lede ? stripHtml(lede[1]) : text.split('\n')[0] || '').slice(0, 140)
+  return { title, summary }
+}
+
+function fmtDate(mtime) {
+  const d = new Date(mtime)
+  const p = n => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+function monthsSince(mtime) {
+  return Math.floor((Date.now() - mtime.getTime()) / (1000 * 60 * 60 * 24 * 30.44))
+}
+
+/** 读文件前 maxBytes 字节。 */
+async function readPrefix(filePath, maxBytes) {
+  let fh
+  try {
+    fh = await open(filePath, 'r')
+    const buf = Buffer.alloc(maxBytes)
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0)
+    return buf.toString('utf8', 0, bytesRead)
+  } finally {
+    if (fh) await fh.close()
+  }
+}
+
+/** 列出某目录的立即子项（真实目录 + 受支持文件），跳过隐藏项与软链。 */
+async function listImmediate(dir) {
+  const dirs = []
+  const files = []
+  let entries
+  try { entries = await readdir(dir, { withFileTypes: true }) } catch { return { dirs, files } }
+  for (const e of entries) {
+    if (e.name.startsWith('.')) continue
+    if (e.isDirectory()) dirs.push(e.name)
+    else if (e.isFile() && isSupported(e.name)) files.push(e.name)
+  }
+  dirs.sort((a, b) => a.localeCompare(b))
+  files.sort((a, b) => a.localeCompare(b))
+  return { dirs, files }
+}
+
+/** 递归统计某目录下受支持文件数（不读内容）。 */
+async function countFiles(dir) {
+  let n = 0
+  const { dirs, files } = await listImmediate(dir)
+  n += files.length
+  for (const d of dirs) n += await countFiles(join(dir, d))
+  return n
+}
+
+/** 递归收集某目录下全部受支持文件绝对路径。 */
+async function collectAllFiles(dir) {
+  const out = []
+  const { dirs, files } = await listImmediate(dir)
+  for (const f of files) out.push(join(dir, f))
+  for (const d of dirs) out.push(...await collectAllFiles(join(dir, d)))
+  return out
+}
+
+/** 收集库源下全部受支持文件（含根目录散落文件）。 */
+async function collectAllFilesAll(root) {
+  const out = []
+  const { files: rootFiles, dirs } = await listImmediate(root)
+  for (const f of rootFiles) out.push(join(root, f))
+  for (const d of dirs) out.push(...await collectAllFiles(join(root, d)))
+  return out
+}
+
+/**
+ * 深度扫描用的文件收集：受基线配置控制（点目录开关 + 排除目录）。
+ * 与 listImmediate 的差别：这里可以显式纳入点目录（如 .scratch 的票卡），
+ * 并把排除目录（缓存/工作树）挡在外面。
+ */
+async function collectAllFilesForScan(root, cfg, errors = null) {
+  const include = new Set(cfg.scan.includeHidden || [])
+  const exclude = new Set(cfg.scan.exclude || [])
+  const out = []
+  const walk = async (dir) => {
+    let entries
+    try { entries = await readdir(dir, { withFileTypes: true }) } catch {
+      // 目录读不出来 ⇒ 整棵子树看不见 ⇒ 必须计数上报（沉默不能证明无事）
+      if (errors) errors.readdirFailures++
+      return
+    }
+    for (const e of entries) {
+      const name = e.name
+      if (exclude.has(name)) continue
+      if (name.startsWith('.') && !include.has(name)) continue
+      if (e.isDirectory()) { await walk(join(dir, name)); continue }
+      if (!e.isFile() || !isSupported(name)) continue
+      out.push(join(dir, name))
+    }
+  }
+  await walk(root)
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// git 工作区状态（「对话更新的文件」观察）
+// ---------------------------------------------------------------------------
+
+let gitCache = { root: null, map: null, at: 0 }
+
+function gitCodeToStatus(code) {
+  if (code[0] === '?' && code[1] === '?') return 'untracked'
+  if (code[0] !== ' ' && code[1] !== ' ') return 'modified'
+  if (code[0] !== ' ') return 'staged'
+  if (code[1] !== ' ') return 'modified'
+  return 'clean'
+}
+
+async function gitStatusMap(root) {
+  const now = Date.now()
+  if (gitCache.root === root && gitCache.map && now - gitCache.at < GIT_TTL) return gitCache.map
+  const map = new Map()
+  try {
+    const { stdout: topOut } = await execFileP('git', ['-C', root, 'rev-parse', '--show-toplevel'], { maxBuffer: 1024 * 1024 })
+    const repoRoot = topOut.trim()
+    if (!repoRoot) throw new Error('not a repo')
+    const { stdout } = await execFileP('git', ['-C', root, 'status', '--porcelain'], { maxBuffer: 128 * 1024 * 1024 })
+    for (const line of stdout.split('\n')) {
+      if (line.length < 4) continue
+      const code = line.slice(0, 2)
+      let p = line.slice(3).trim()
+      const arrow = p.indexOf(' -> ')
+      if (arrow !== -1) p = p.slice(arrow + 4)
+      const abs = join(repoRoot, p)
+      const rel = relative(root, abs).split(sep).join('/')
+      if (rel.startsWith('..')) continue
+      map.set(rel, code)
+    }
+  } catch {
+    // 非 git 仓库或 git 不可用 → 空 map（全部 clean）
+  }
+  gitCache = { root, map, at: now }
+  return map
+}
+
+function gitStatusOf(gitMap, id) {
+  if (!gitMap) return 'clean'
+  const code = gitMap.get(id)
+  return code ? gitCodeToStatus(code) : 'clean'
+}
+
+// ---------------------------------------------------------------------------
+// 标注（高亮 + 评论）
+// ---------------------------------------------------------------------------
+
+function loadAnnotations() {
+  try {
+    if (!existsSync(ANNOTATIONS_FILE)) return { annotations: [] }
+    const d = JSON.parse(readFileSync(ANNOTATIONS_FILE, 'utf8'))
+    return Array.isArray(d.annotations) ? d : { annotations: [] }
+  } catch {
+    return { annotations: [] }
+  }
+}
+
+function saveAnnotations(data) {
+  try {
+    writeFileSync(ANNOTATIONS_FILE, JSON.stringify(data, null, 2))
+    return true
+  } catch {
+    return false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// [[wikilink]] 引用索引（反向链接 / 断链 / 孤立）
+// ---------------------------------------------------------------------------
+
+let wikiCache = { root: null, index: null, at: 0 }
+
+/** OCR 页码/段落标记（不是 wikilink）：[[第 N 页]]、[[段落 N]]、[[第 N 部分]] 等。 */
+const PAGE_MARKER_RE = /^(第\s*[\d一二三四五六七八九十百]+\s*(页|部分|章|节|段)|段落\s*\d+|节\s*\d+|图\s*\d+|表\s*\d+)/
+
+function isPageMarker(target) {
+  return PAGE_MARKER_RE.test(target.trim())
+}
+
+function parseWikiLinks(text) {
+  const out = []
+  const re = /\[\[([^\]]+)\]\]/g
+  let m
+  while ((m = re.exec(text))) {
+    let t = m[1].trim()
+    t = t.split('|')[0].trim()
+    t = t.split('#')[0].trim()
+    if (t && !isPageMarker(t)) out.push(t)
+  }
+  return out
+}
+
+/** 归一化 wikilink 目标：去路径、去扩展名、小写。 */
+function normalizeTarget(target) {
+  let t = target.replace(/\\/g, '/').split('/').pop() || ''
+  t = t.replace(/\.(md|markdown|txt)$/i, '')
+  return t.trim().toLowerCase()
+}
+
+async function buildWikiIndex(root, fileList = null) {
+  const now = Date.now()
+  const cacheKey = fileList ? String(fileList.length) + ':' + String(fileList[0]) : 'auto'
+  if (wikiCache.root === root && wikiCache.key === cacheKey && wikiCache.index && now - wikiCache.at < WIKI_TTL) return wikiCache.index
+  const index = { entryNames: new Map(), backlinksByTarget: new Map(), linksBySource: new Map() }
+  const allFiles = fileList || await collectAllFilesAll(root)
+  for (const fp of allFiles) {
+    const id = relative(root, fp).split(sep).join('/')
+    const base = normalizeTarget(basename(fp))
+    if (base) {
+      if (!index.entryNames.has(base)) index.entryNames.set(base, new Set())
+      index.entryNames.get(base).add(id)
+    }
+    if (!isWiki(basename(fp))) continue
+    let raw
+    try { raw = await readFile(fp, 'utf8') } catch { continue }
+    const links = parseWikiLinks(raw)
+    if (links.length === 0) continue
+    const targets = new Set()
+    for (const l of links) {
+      const nt = normalizeTarget(l)
+      if (!nt) continue
+      targets.add(nt)
+      if (!index.backlinksByTarget.has(nt)) index.backlinksByTarget.set(nt, new Set())
+      index.backlinksByTarget.get(nt).add(id)
+    }
+    index.linksBySource.set(id, targets)
+  }
+  wikiCache = { root, key: cacheKey, index, at: now }
+  return index
+}
+
+/** 解析并检测 markdown 相对路径死链（[text](path)）。 */
+async function findRelativeDeadLinks(filePath, text) {
+  const dead = []
+  if (!text.includes('](')) return dead
+  const re = /\]\(\s*([^)\s]+)/g
+  let m
+  while ((m = re.exec(text))) {
+    const p = m[1].trim()
+    if (/^(https?:|#|\/)/.test(p)) continue
+    try {
+      const st = await stat(join(dirname(filePath), p))
+      if (!st.isFile() && !st.isDirectory()) dead.push(p)
+    } catch {
+      dead.push(p)
+    }
+  }
+  return dead
+}
+
+/** 从文件前 PREVIEW_BYTES 字节提取条目摘要（不含正文）。 */
+async function buildFileSummary(filePath, kbRoot, gitMap, cfg = loadBaseline()) {
+  try {
+    const [raw, st] = await Promise.all([readPrefix(filePath, PREVIEW_BYTES), stat(filePath)])
+    const isHtml = /\.html?$/i.test(filePath)
+    const { title, summary } = isHtml ? extractFromHtml(raw) : extractFromMd(raw)
+    const id = relative(kbRoot, filePath).split(sep).join('/')
+    return {
+      id,
+      name: basename(filePath),
+      title: title || basename(filePath),
+      summary: summary || '（无摘要）',
+      updatedAt: fmtDate(st.mtime),
+      status: STATUS.synced,
+      git: gitStatusOf(gitMap, id),
+      empty: st.size === 0,
+      placeholder: hasValuePositionPlaceholder(raw, cfg),
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 顶层扫描：域 + 计数（不读内容）。根目录散落文件归入「根目录」域。 */
+async function scanTopLevel(kbRoot) {
+  const domains = []
+  if (!kbRoot) return { domains }
+  const { dirs, files } = await listImmediate(kbRoot)
+  if (files.length > 0) {
+    domains.push({ id: '__root__', name: '根目录', count: files.length })
+  }
+  for (const d of dirs) {
+    const count = await countFiles(join(kbRoot, d))
+    if (count > 0) domains.push({ id: d, name: d, count })
+  }
+  return { domains }
+}
+
+/** 安全化相对路径：拒绝 `..` / `.`，返回规范相对路径（无前导斜杠）。 */
+function safeRel(relPath) {
+  const parts = (relPath || '').split('/').filter(p => p !== '' && p !== '.')
+  if (parts.some(p => p === '..')) return null
+  return parts.join('/')
+}
+
+/** 列出某相对路径的立即子项（文件夹 + 文件摘要），供 UI 树懒加载。 */
+async function listChildren(kbRoot, relPath) {
+  const result = { path: relPath || '__root__', folders: [], files: [] }
+  if (!kbRoot) return result
+  const rel = relPath === '__root__' || relPath === '' ? '' : safeRel(relPath)
+  if (rel === null) { result.error = 'invalid path'; return result }
+  const base = rel === '' ? kbRoot : join(kbRoot, rel)
+  const { dirs, files } = await listImmediate(base)
+  const gitMap = await gitStatusMap(kbRoot)
+  for (const d of dirs) {
+    result.folders.push({ name: d, path: rel === '' ? d : `${rel}/${d}` })
+  }
+  for (const f of files) {
+    const s = await buildFileSummary(join(base, f), kbRoot, gitMap)
+    if (s) result.files.push(s)
+  }
+  return result
+}
+
+/** 计算单条目的引用相关字段（反向链接 / 断链 / 孤立）。 */
+function wikiFactsFor(index, id, basenameOfFile) {
+  const base = normalizeTarget(basenameOfFile)
+  const backlinks = base ? [...(index.backlinksByTarget.get(base) || [])].filter(x => x !== id) : []
+  const targets = index.linksBySource.get(id)
+  const brokenLinks = []
+  if (targets) {
+    for (const t of targets) {
+      if (!index.entryNames.has(t)) brokenLinks.push(t)
+    }
+  }
+  return { backlinks, brokenLinks, orphan: backlinks.length === 0 }
+}
+
+/** 读单个条目全文（带 git 状态、引用、缺陷）。 */
+/** 扫描集文件列表缓存（按根目录）：让 readEntry 的引用索引与态势扫描同源。 */
+let scanFileCache = { root: null, at: 0, files: null }
+
+async function scanFilesFor(kbRoot) {
+  const now = Date.now()
+  if (scanFileCache.root === kbRoot && scanFileCache.files && now - scanFileCache.at < 60000) return scanFileCache.files
+  const cfg = loadBaseline()
+  const files = await collectAllFilesForScan(kbRoot, cfg)
+  scanFileCache = { root: kbRoot, at: now, files }
+  return files
+}
+
+async function readEntry(kbRoot, id, cfg = loadBaseline()) {
+  if (!kbRoot) return null
+  const rel = safeRel(id)
+  if (rel === null) return null
+  const filePath = join(kbRoot, rel)
+  try {
+    const [raw, st] = await Promise.all([readFile(filePath, 'utf8'), stat(filePath)])
+    const isHtml = /\.html?$/i.test(filePath)
+    const { title, summary, content } = isHtml ? { ...extractFromHtml(raw), content: stripHtml(raw) } : { ...extractFromMd(raw), content: raw }
+    const parts = rel.split('/')
+    const domain = parts.length > 1 ? parts[0] : '__root__'
+    const gitMap = await gitStatusMap(kbRoot)
+    const index = await buildWikiIndex(kbRoot, await scanFilesFor(kbRoot))
+    const { backlinks, brokenLinks, orphan } = wikiFactsFor(index, rel, basename(filePath))
+    const relativeDead = await findRelativeDeadLinks(filePath, raw)
+    return {
+      id: rel,
+      domain,
+      domainName: domain === '__root__' ? '根目录' : domain,
+      title: title || basename(filePath),
+      content,
+      tags: [],
+      backlinks,
+      brokenLinks,
+      relativeDead,
+      orphan,
+      empty: st.size === 0,
+      placeholder: hasValuePositionPlaceholder(raw, cfg),
+      staleMonths: monthsSince(st.mtime),
+      updatedAt: fmtDate(st.mtime),
+      status: STATUS.synced,
+      git: gitStatusOf(gitMap, rel),
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 扁平扫描（按域，可选只扫指定域），供工具/搜索用；只读摘要，不含正文与 git。 */
+async function scanFlatDomains(kbRoot, domainFilter) {
+  const domains = []
+  if (!kbRoot) return domains
+  const { dirs, files: rootFiles } = await listImmediate(kbRoot)
+  if (rootFiles.length > 0 && (domainFilter === '' || domainFilter === '__root__')) {
+    const entries = []
+    for (const f of rootFiles) {
+      const s = await buildFileSummary(join(kbRoot, f), kbRoot, null)
+      if (s) entries.push(s)
+    }
+    domains.push({ id: '__root__', name: '根目录', entries })
+  }
+  for (const d of dirs) {
+    if (domainFilter !== '' && domainFilter !== d) continue
+    const files = await collectAllFiles(join(kbRoot, d))
+    const entries = []
+    for (const f of files) {
+      const s = await buildFileSummary(f, kbRoot, null)
+      if (s) entries.push(s)
+    }
+    if (entries.length > 0) domains.push({ id: d, name: d, entries })
+  }
+  return domains
+}
+
+function summarize(domain, entry) {
+  return {
+    id: entry.id, domain: domain.id, domainName: domain.name,
+    title: entry.title, summary: entry.summary,
+    updatedAt: entry.updatedAt, status: entry.status,
+  }
+}
+
+function matches(entry, query) {
+  const q = query.trim().toLowerCase()
+  if (q === '') return true
+  return entry.title.toLowerCase().includes(q) || entry.summary.toLowerCase().includes(q)
+}
+
+function json(status, obj) {
+  return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } })
+}
+
+// ---------------------------------------------------------------------------
+// 自动评论（非缺陷能收敛 → origin=auto 标注）
+// ---------------------------------------------------------------------------
+
+function autoCommentText(rule, c) {
+  switch (rule) {
+    case 'orphan': return '无反向链接：此条目没有被任何其他条目通过 [[wikilink]] 引用，可能未被纳入索引。'
+    case 'stale': return `陈旧：此条目已 ${c.staleMonths} 个月未更新（最近更新 ${c.updatedAt}）。`
+    case 'title-mismatch': return `标题不一致：首行标题「${c.title}」与文件名「${c.name}」不一致。`
+    default: return ''
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 深度巡检引擎（态势）：全库逐文件读全文，逐族取证，按「探针视野 × 已知标记」定象限
+// ---------------------------------------------------------------------------
+
+/** 掩掉代码块与行内代码（保留行数）：示例代码里的 [[..]] / TODO 不是缺陷。 */
+function maskCodeLines(text) {
+  const lines = text.split('\n')
+  let inFence = false
+  return lines.map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) { inFence = !inFence; return '' }
+    if (inFence) return ''
+    return line.replace(/`[^`]*`/g, '')
+  })
+}
+
+/** 占位串匹配器：基线可自定义 pattern（正则源码）。exact=值位判定，loose=散文提及（只计数不算缺陷）。 */
+function placeholderMatcher(cfg) {
+  const over = cfg?.families?.placeholder
+  const srcs = (over && Array.isArray(over.patterns) && over.patterns.length)
+    ? over.patterns.filter(x => typeof x === 'string')
+    // 默认只收「未填标记」：TODO/FIXME/TBD/待补/待完善/待补充。
+    // 「待办」「占位」在中文语境里几乎总是状态名/列名/描述词，不是没填的槽位 ⇒ 不收。
+    : ['TODO|FIXME|TBD|待补|待完善|待补充']
+  const exact = []
+  const loose = []
+  // 大小写：默认敏感（"todo" 这类合法枚举值不算占位，"TODO" 才算）；可在基线里放宽。
+  const ci = cfg?.families?.placeholder?.caseSensitive === false ? 'i' : ''
+  for (const s of srcs) {
+    try { exact.push(new RegExp('^(?:' + s + ')$', ci)) } catch { /* 非法正则：跳过，不静默当成「无缺陷」 */ }
+    try { loose.push(new RegExp(s, ci)) } catch { /* 同上 */ }
+  }
+  return {
+    exact,
+    loose,
+    isExact: (v) => exact.some(re => re.test(v)),
+    isLoose: (v) => loose.some(re => re.test(v)),
+  }
+}
+
+/** 去掉包裹符号（引号/括号/反引号）。 */
+function stripWrap(s) {
+  return String(s || '').trim().replace(/^[`"'「『（(]+|[`"'」』）)]+$/g, '').trim()
+}
+
+/** 占位串是否在「值位」（非表格行）：键值对 / 整行即占位。散文提及不算缺陷。 */
+function placeholderInValue(line, matcher) {
+  const t = line.trim()
+  if (!matcher.isLoose(t)) return false
+  // 键值对：值可在行尾，允许尾随逗号
+  const kv = t.match(/[:：=]\s*([^:：=]*?),?\s*$/)
+  if (kv && matcher.isExact(stripWrap(kv[1]))) return true
+  const bare = stripWrap(t.replace(/^(?:[-*+]\s+)+/, ''))
+  if (matcher.isExact(bare)) return true
+  return false
+}
+
+/** 表格分隔行（| --- | --- |）。 */
+function isTableSeparator(line) {
+  const t = (line || '').trim()
+  if (!t.startsWith('|')) return false
+  // GFM 允许尾管省略：`| --- | ---` 也算分隔行
+  const body = t.replace(/\|$/, '')
+  if (!/^[\s:\-|]+$/.test(body)) return false
+  return body.includes('-')
+}
+
+/** wikilink 目标是否像一个「条目名」：排除 OCR 表格引用 / 日期 / 片段引用 / JSON 片段 / 残留文本。 */
+function plausibleWikiTarget(t) {
+  if (!t) return false
+  if (/\s/.test(t)) return false
+  if (/^[:：]/.test(t)) return false
+  if (/^["'“”‘\[{]/.test(t)) return false
+  if (/["'“”‘\]]/.test(t)) return false
+  if (/[,;]/.test(t)) return false
+  if (!/[\p{L}]/u.test(t)) return false
+  if (t === '…' || t === '...') return false
+  // JSON 里的 [[..]] 是数据不是引用（如 "fields": [["a","b"]]）⇒ 不当断链
+  if (/^\[.*\]$/.test(t)) return false
+  if (/^\{.*\}$/.test(t)) return false
+  return true
+}
+
+/** 相对链接目标是否值得判死链：排除纯数字 / 纯符号 / 无扩展名无斜杠的散文碎片。 */
+function plausibleRelativeTarget(t) {
+  if (!t) return false
+  if (/^\d+$/.test(t)) return false
+  if (/^[.\-/\\]+$/.test(t)) return false
+  // 像文件路径才判：要么带扩展名，要么带目录分隔符
+  const last = t.split('/').pop() || ''
+  if (!t.includes('/') && !/\.[A-Za-z0-9]{1,8}$/.test(last)) return false
+  return true
+}
+
+/** 整文件是否含「值位占位」（与缺陷族同一判据）：供列表/详情徽标用，避免两套口径。 */
+function hasValuePositionPlaceholder(raw, cfg) {
+  const pm = placeholderMatcher(cfg)
+  const masked = maskCodeLines(raw)
+  let tableStructured = false
+  let pendingHeaderCells = null
+  let headerCells = null
+  for (let i = 0; i < masked.length; i++) {
+    const line = masked[i]
+    const trimmed = line.trim()
+    if (trimmed.startsWith('|')) {
+      const cells = trimmed.split('|').slice(1, -1).map(c => stripWrap(c))
+      if (isTableSeparator(trimmed)) { tableStructured = true; headerCells = pendingHeaderCells; pendingHeaderCells = null; continue }
+      if (!tableStructured) { pendingHeaderCells = cells; continue }
+      for (let ci = 0; ci < cells.length; ci++) {
+        if (!pm.isExact(cells[ci])) continue
+        if (headerCells && headerCells[ci] && stripWrap(headerCells[ci]) === cells[ci]) continue
+        return true
+      }
+      continue
+    }
+    if (!pm.isLoose(line)) { tableStructured = false; headerCells = null; pendingHeaderCells = null; continue }
+    if (placeholderInValue(line, pm)) return true
+    tableStructured = false
+    headerCells = null
+    pendingHeaderCells = null
+  }
+  return false
+}
+
+/** 造一条缺陷记录（带证据 + 解释）。 */
+function mkDefect(family, line, snippet, meta, extra = {}) {
+  return {
+    family,
+    label: meta.label,
+    severity: meta.severity,
+    line: line ?? null,
+    snippet: (snippet ?? '').trim().slice(0, 160),
+    why: meta.why,
+    action: meta.action,
+    ...extra,
+  }
+}
+
+/**
+ * 扫一个文件，产出该文件的缺陷（每族至多一条，带行号证据）与被抑制的噪声计数。
+ * 噪声不静默：每类抑制都计数上报（沉默不能证明无事）。
+ */
+async function scanOneFile(kbRoot, fp, cfg, index, byBase) {
+  const id = relative(kbRoot, fp).split(sep).join('/')
+  const name = basename(fp)
+  const st = await stat(fp)
+  const defects = []
+  const suppressed = { placeholderProse: 0, placeholderCellNoHit: 0, placeholderColumnName: 0, wikilinkShape: 0, relativeNonPath: 0, relativeRootRelative: 0 }
+  let skipped = false
+  const size = st.size
+
+  if (st.size === 0) {
+    defects.push(mkDefect('empty', null, '', familyMeta('empty', cfg)))
+    return { id, name, size, skipped, defects, suppressed, domain: domainOfId(id) }
+  }
+  if (st.size > DEEP_READ_MAX) {
+    skipped = true
+    return { id, name, size, skipped, reason: 'too-large', defects, suppressed, domain: domainOfId(id) }
+  }
+
+  let raw = ''
+  try { raw = await readFile(fp, 'utf8') } catch {
+    return { id, name, size, skipped: true, reason: 'read-failed', defects, suppressed, domain: domainOfId(id) }
+  }
+  const masked = maskCodeLines(raw)
+  const rawLines = raw.split('\n')
+  const offsets = new Array(rawLines.length)
+  let acc = 0
+  for (let i = 0; i < rawLines.length; i++) { offsets[i] = acc; acc += rawLines[i].length + 1 }
+
+  // 占位串（值位才算缺陷）
+  // 表格：必须有分隔行才算「结构化表」；无表头结构的片段表（归档拆解件常见）不按值位判，
+  // 否则会把「列名叫待办」当成没填的值（假红）。
+  const pm = placeholderMatcher(cfg)
+  let phCount = 0
+  let tableStructured = false
+  const recordPlaceholder = (i, line) => {
+    phCount++
+    if (phCount === 1) {
+      defects.push(mkDefect('placeholder', i + 1, line, familyMeta('placeholder', cfg), { occurrences: 1 }))
+    } else {
+      const d = defects[defects.length - 1]
+      if (d.family === 'placeholder') d.occurrences = phCount
+    }
+  }
+  // 表格结构判定：markdown 表是「表头行 → 分隔行 → 数据行」。
+  // 关键：分隔行在表头行之后 ⇒ 必须先记住「分隔行之前那一行」才是列名集合。
+  let headerCells = null
+  let pendingHeaderCells = null
+  for (let i = 0; i < masked.length; i++) {
+    const line = masked[i]
+    const trimmed = line.trim()
+    if (trimmed.startsWith('|')) {
+      const cells = trimmed.split('|').slice(1, -1).map(c => stripWrap(c))
+      if (isTableSeparator(trimmed)) {
+        // 分隔行：它之前那一行是表头
+        tableStructured = true
+        headerCells = pendingHeaderCells
+        pendingHeaderCells = null
+        continue
+      }
+      if (!tableStructured) {
+        // 还没遇到分隔行：这一行只可能是表头候选，先记住
+        pendingHeaderCells = cells
+        suppressed.placeholderCellNoHit++
+        continue
+      }
+      let hit = false
+      for (let ci = 0; ci < cells.length; ci++) {
+        if (!pm.isExact(cells[ci])) continue
+        // 该格若与表头列名相同 ⇒ 它是「这一列本来就是待办/占位」的定义行，不是没填的值
+        if (headerCells && headerCells[ci] && stripWrap(headerCells[ci]) === cells[ci]) { suppressed.placeholderColumnName++; continue }
+        hit = true
+        break
+      }
+      if (hit) recordPlaceholder(i, line)
+      else suppressed.placeholderCellNoHit++
+      continue
+    }
+    // 非表格行
+    if (!pm.isLoose(line)) { tableStructured = false; headerCells = null; pendingHeaderCells = null; continue }
+    if (placeholderInValue(line, pm)) recordPlaceholder(i, line)
+    else suppressed.placeholderProse++
+    tableStructured = false
+    headerCells = null
+    pendingHeaderCells = null
+  }
+
+  // JSON 可解析性
+  if (/\.json$/i.test(fp)) {
+    try { JSON.parse(raw) } catch (e) {
+      defects.push(mkDefect('json-parse', null, String(e.message).slice(0, 120), familyMeta('json-parse', cfg)))
+    }
+  }
+
+  // wikilink 断链（只在掩码后的正文里找）
+  const brokenSet = new Map()
+  for (let i = 0; i < masked.length; i++) {
+    const line = masked[i]
+    if (!line.includes('[[')) continue
+    const re = /\[\[([^\]]+)\]\]/g
+    let m
+    while ((m = re.exec(line))) {
+      let t = m[1].trim().split('|')[0].trim().split('#')[0].trim()
+      if (!t || isPageMarker(t)) continue
+      if (!plausibleWikiTarget(t)) {
+        // 默认：目标须像条目名（不含空格）⇒ 本库里的 OCR 表格引用（[[表格1 行1]]）不算断链。
+        // 若某库的条目名确实带空格，可在基线里开 allowSpaceTargets（仍要求像文件名）。
+        const allowSpace = cfg?.families?.['broken-links']?.allowSpaceTargets === true
+        if (!(allowSpace && /\.[A-Za-z0-9]{1,8}$/.test(t))) { suppressed.wikilinkShape++; continue }
+      }
+      const nt = normalizeTarget(t)
+      if (nt && !index.entryNames.has(nt)) brokenSet.set(t, { target: t, line: i + 1, snippet: line })
+    }
+  }
+  if (brokenSet.size > 0) {
+    const first = [...brokenSet.values()][0]
+    defects.push(mkDefect('broken-links', first.line, first.snippet, familyMeta('broken-links', cfg), {
+      targets: [...brokenSet.keys()].slice(0, 10),
+      occurrences: brokenSet.size,
+    }))
+  }
+
+  // 相对路径死链
+  // 语义兜底：先按「文件所在目录」解析；再按「库源根」解析（很多文档用根相对写法）。
+  // 两者都落空才判死链 —— 否则会把根相对写法误报成死链（假红）。
+  const relSet = new Map()
+  for (let i = 0; i < masked.length; i++) {
+    const line = masked[i]
+    if (!line.includes('](')) continue
+    const re = /\]\(\s*([^)\s]+)/g
+    let m
+    while ((m = re.exec(line))) {
+      const t = m[1].trim()
+      if (/^(https?:|#|\/)/.test(t)) continue
+      if (!plausibleRelativeTarget(t)) { suppressed.relativeNonPath++; continue }
+      let alive = false
+      try {
+        const stt = await stat(join(dirname(fp), t))
+        alive = stt.isFile() || stt.isDirectory()
+      } catch { alive = false }
+      if (!alive) {
+        try {
+          const stt2 = await stat(join(kbRoot, t))
+          alive = stt2.isFile() || stt2.isDirectory()
+        } catch { alive = false }
+        if (alive) { suppressed.relativeRootRelative++; continue }
+      }
+      if (!alive) relSet.set(t, { target: t, line: i + 1, snippet: line })
+    }
+  }
+  if (relSet.size > 0) {
+    const first = [...relSet.values()][0]
+    // 可理解性增强：目标「其实存在，只是相对层级/位置写错」时给出候选位置。
+    const candidates = []
+    for (const r of relSet.values()) {
+      const base = (r.target.split('/').pop() || '').split('#')[0]
+      const hits = byBase ? byBase.get(base) : null
+      if (!hits) continue
+      for (const h of hits) {
+        if (h === id) continue
+        if (!candidates.includes(h)) candidates.push(h)
+      }
+    }
+    const hint = candidates.length > 0
+      ? `目标其实存在，只是相对层级/位置写错；候选位置：${candidates.slice(0, 3).join('、')}`
+      : '库内没有任何同名文件 ⇒ 目标可能已被删除或改名。'
+    defects.push(mkDefect('relative-dead', first.line, first.snippet, familyMeta('relative-dead', cfg), {
+      targets: [...relSet.keys()].slice(0, 10),
+      candidates: candidates.slice(0, 5),
+      hint,
+      occurrences: relSet.size,
+    }))
+  }
+
+  // 「只读前 8KB 会漏掉」的深度标记：证据行是否落在预览窗口之外
+  for (const d of defects) {
+    if (d.line && d.line <= masked.length && offsets[d.line - 1] >= PREVIEW_BYTES) d.beyondPreview = true
+  }
+  return { id, name, size, skipped, defects, suppressed, domain: domainOfId(id) }
+}
+
+/**
+ * 全库深度巡检 + 态势聚合。
+ * 覆盖三件事：① 缺陷是否真（去噪 + 取证）② 缺陷在哪（域/区）③ 探针有没有深入（象限）。
+ */
+async function scanPosture(kbRoot, cfg) {
+  const scanErrors = { readdirFailures: 0, readFailures: 0 }
+  const files = await collectAllFilesForScan(kbRoot, cfg, scanErrors)
+  const index = await buildWikiIndex(kbRoot, files)
+  const byBase = new Map()
+  for (const fp of files) {
+    const id = relative(kbRoot, fp).split(sep).join('/')
+    const base = basename(fp)
+    if (!byBase.has(base)) byBase.set(base, [])
+    byBase.get(base).push(id)
+  }
+  const { known, sources, reportSources, markingSources } = buildKnownSet(kbRoot, cfg)
+  const defects = []
+  const suppressedTotal = { placeholderProse: 0, placeholderCellNoHit: 0, placeholderColumnName: 0, wikilinkShape: 0, relativeNonPath: 0, relativeRootRelative: 0 }
+  const zoneCounts = { active: 0, archive: 0, generated: 0, vendor: 0, scratch: 0 }
+  const domainStats = new Map()
+  let skippedLarge = 0
+  const skippedFiles = []
+  let inScopeEntries = 0
+  let outScopeEntries = 0
+  let beyondPreview = 0
+
+  for (const fp of files) {
+    const id = relative(kbRoot, fp).split(sep).join('/')
+    const zone = zoneOf(id, cfg)
+    zoneCounts[zone] = (zoneCounts[zone] || 0) + 1
+    const scopeHit = inProbeScope(id, cfg.probe.scope)
+    if (scopeHit === true) inScopeEntries++
+    else if (scopeHit === false) outScopeEntries++
+
+    const res = await scanOneFile(kbRoot, fp, cfg, index, byBase)
+    if (res.skipped) {
+      if (res.reason === 'read-failed') scanErrors.readFailures++
+      else skippedLarge++
+      if (skippedFiles.length < 50) skippedFiles.push({ id: res.id, size: res.size, reason: res.reason || 'read-failed' })
+    }
+    for (const k of Object.keys(suppressedTotal)) suppressedTotal[k] += res.suppressed[k] || 0
+
+    const knownHit = isKnownPath(id, known)
+    let stat = domainStats.get(res.domain)
+    if (!stat) { stat = { domain: res.domain, domainName: res.domain === '__root__' ? '根目录' : res.domain, entries: 0, defects: 0, blind: 0, missed: 0, known: 0, nobase: 0, families: {} }; domainStats.set(res.domain, stat) }
+    stat.entries++
+
+    for (const d of res.defects) {
+      const quadrant = cfg.probe.scope.length === 0
+        ? QUADRANT.nobase
+        : (knownHit ? QUADRANT.known : (scopeHit ? QUADRANT.missed : QUADRANT.blind))
+      const rec = {
+        id,
+        path: id,
+        domain: res.domain,
+        zone,
+        family: d.family,
+        label: d.label,
+        severity: d.severity,
+        line: d.line,
+        snippet: d.snippet,
+        targets: d.targets || null,
+        candidates: d.candidates || null,
+        hint: d.hint || null,
+        occurrences: d.occurrences || 1,
+        beyondPreview: !!d.beyondPreview,
+        why: d.why,
+        action: d.action,
+        probe: { inScope: scopeHit, known: knownHit, quadrant },
+      }
+      if (rec.beyondPreview) beyondPreview++
+      defects.push(rec)
+      stat.defects++
+      stat.families[d.family] = (stat.families[d.family] || 0) + 1
+      if (quadrant === QUADRANT.blind) stat.blind++
+      else if (quadrant === QUADRANT.missed) stat.missed++
+      else if (quadrant === QUADRANT.known) stat.known++
+      else stat.nobase++
+    }
+  }
+
+  const quadrants = { [QUADRANT.blind]: 0, [QUADRANT.missed]: 0, [QUADRANT.known]: 0, [QUADRANT.nobase]: 0 }
+  const families = {}
+  const zones = {}
+  for (const d of defects) {
+    quadrants[d.probe.quadrant] = (quadrants[d.probe.quadrant] || 0) + 1
+    families[d.family] = (families[d.family] || 0) + 1
+    zones[d.zone] = (zones[d.zone] || 0) + 1
+  }
+  // 排序：先「现在该不该修」（区域），再「探针有没有深入」（象限），再严重度。
+  const zoneRank = { active: 0, scratch: 1, generated: 2, vendor: 3, archive: 4 }
+  const quadRank = { [QUADRANT.blind]: 0, [QUADRANT.missed]: 1, [QUADRANT.known]: 2, [QUADRANT.nobase]: 3 }
+  const sevRank = { high: 0, medium: 1, low: 2 }
+  defects.sort((a, b) => {
+    const z = (zoneRank[a.zone] ?? 9) - (zoneRank[b.zone] ?? 9)
+    if (z !== 0) return z
+    const q = (quadRank[a.probe.quadrant] ?? 9) - (quadRank[b.probe.quadrant] ?? 9)
+    if (q !== 0) return q
+    const s = (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9)
+    if (s !== 0) return s
+    return a.id.localeCompare(b.id)
+  })
+
+  return {
+    root: kbRoot,
+    scannedAt: new Date().toISOString(),
+    totals: {
+      entries: files.length,
+      skippedLarge,
+      defects: defects.length,
+      beyondPreview,
+      zones: zoneCounts,
+    },
+    scanErrors,
+    skippedFiles,
+    probe: {
+      name: cfg.probe.name || '（未配置探针基线）',
+      scope: cfg.probe.scope,
+      scopeEntries: cfg.probe.scope.length ? inScopeEntries : null,
+      outOfScopeEntries: cfg.probe.scope.length ? outScopeEntries : null,
+      knownPaths: known.size,
+      reports: reportSources,
+      markingSourceCount: markingSources.length,
+      markingSources: markingSources.slice(0, 10),
+      sourceCount: sources.length,
+    },
+    quadrants,
+    families,
+    zones,
+    domains: [...domainStats.values()].sort((a, b) => b.defects - a.defects || b.entries - a.entries),
+    suppressed: suppressedTotal,
+    defects,
+  }
+}
+
+/** 态势结果缓存（TTL 120s）：全库深扫不便宜，别每次点按钮都重扫。 */
+let postureCache = { root: null, at: 0, data: null }
+const POSTURE_TTL = 120 * 1000
+
+async function getPosture(kbRoot, force = false) {
+  const now = Date.now()
+  if (!force && postureCache.root === kbRoot && postureCache.data && now - postureCache.at < POSTURE_TTL) {
+    return { ...postureCache.data, cached: true }
+  }
+  const cfg = loadBaseline()
+  const data = await scanPosture(kbRoot, cfg)
+  postureCache = { root: kbRoot, at: now, data }
+  return { ...data, cached: false }
+}
+
+/** 巡检（兼容接口）：用与态势层同一套判据，避免旧口径（只读前 8KB、散文占位当缺陷）误导。 */
+async function inspectLibrary(kbRoot) {
+  const cfg = loadBaseline()
+  const allFiles = await collectAllFilesForScan(kbRoot, cfg)
+  const index = await buildWikiIndex(kbRoot, allFiles)
+  // 候选位置要靠「同名文件索引」⇒ 必须与扫描同源地构造，否则 hint 会给出「库内无同名文件」的错误诊断
+  const byBase = new Map()
+  for (const fp of allFiles) {
+    const id = relative(kbRoot, fp).split(sep).join('/')
+    const base = basename(fp)
+    if (!byBase.has(base)) byBase.set(base, [])
+    byBase.get(base).push(id)
+  }
+  const data = loadAnnotations()
+  const existing = new Set(data.annotations.filter(a => a.origin === 'auto').map(a => a.file + '\u0000' + a.rule))
+  const defects = []
+  let autoCommented = 0
+  let autoCapped = 0
+  for (const fp of allFiles) {
+    const res = await scanOneFile(kbRoot, fp, cfg, index, byBase)
+    if (res.defects.length > 0) {
+      defects.push({
+        id: res.id,
+        name: res.name,
+        title: res.name,
+        domain: res.domain,
+        kinds: res.defects.map(d => d.family),
+        defects: res.defects.map(d => ({ family: d.family, label: d.label, severity: d.severity, line: d.line, snippet: d.snippet, why: d.why, action: d.action, candidates: d.candidates || null, hint: d.hint || null })),
+      })
+    }
+    // 非缺陷能收敛 → 自动评论（陈旧）。当前仅「陈旧」干净可用：
+    // 「孤立」在无 wikilink 生态的库上恒真、「标题不一致」在结构化文件名的库上过噪，暂不自动评论。
+    const st = await stat(fp)
+    const staleMonths = monthsSince(st.mtime)
+    if (staleMonths >= STALE_MONTHS && autoCommented < AUTO_COMMENT_CAP) {
+      const key = fp + '\u0000stale'
+      if (!existing.has(key)) {
+        data.annotations.push({
+          id: randomUUID(), file: fp, quote: '',
+          comment: autoCommentText('stale', { staleMonths, updatedAt: fmtDate(st.mtime) }),
+          origin: 'auto', rule: 'stale', createdAt: new Date().toISOString(),
+        })
+        existing.add(key)
+        autoCommented++
+      }
+    } else if (staleMonths >= STALE_MONTHS) {
+      autoCapped++
+    }
+  }
+  saveAnnotations(data)
+  defects.sort((a, b) => a.id.localeCompare(b.id))
+  return { total: allFiles.length, defects, autoCommented, autoCapped, criteria: 'posture-v2' }
+}
+
+// ---------------------------------------------------------------------------
+// 工具定义（原始 ToolDefinition；defineTool 产物同构）。
+// ---------------------------------------------------------------------------
+
+const entrySchema = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    id: { type: 'string' }, domain: { type: 'string' }, domainName: { type: 'string' },
+    title: { type: 'string' }, summary: { type: 'string' },
+    updatedAt: { type: 'string' }, status: { type: 'string' },
+  },
+  required: ['id', 'domain', 'domainName', 'title', 'summary', 'updatedAt', 'status'],
+}
+
+const annotationSchema = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    id: { type: 'string' }, file: { type: 'string' }, quote: { type: 'string' },
+    comment: { type: 'string' }, origin: { type: 'string' }, rule: { type: 'string' },
+    createdAt: { type: 'string' },
+  },
+  required: ['id', 'file', 'quote', 'comment'],
+}
+
+/**
+ * 插件配置：kbRoot 指向使用者的知识库根目录（默认源；运行时可在 UI 换源）。
+ * Schemastery 由宿主提供；在 linked（软链）本地安装下不可解析，动态导入 +
+ * 优雅降级：发布安装有 Config UI，软链测试退化为读取原始 config.kbRoot。
+ */
+let Config
+try {
+  const { default: Schema } = await import('@deepseek-ai/schemastery')
+  Config = Schema.object({
+    kbRoot: Schema.string().description('知识库根目录绝对路径；插件扫描该目录，顶层目录为域、文件为条目').default(''),
+  })
+} catch {
+  Config = undefined
+}
+
+export { Config }
+export const inject = ['tools', 'connection']
+
+// 导出扫描内核（供工具链/测试直接对任意库源跑同一套态势计算，不依赖运行时根目录）。
+export { scanPosture, loadBaseline, getPosture }
+
+export function apply(ctx, config = {}) {
+  const defaultRoot = typeof config.kbRoot === 'string' ? config.kbRoot : ''
+
+  // 换源持久化：优先读插件自己的状态文件，否则回落 config.kbRoot。
+  let currentRoot = defaultRoot
+  if (existsSync(STATE_FILE)) {
+    try {
+      const saved = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
+      if (saved && typeof saved.root === 'string' && saved.root) currentRoot = saved.root
+    } catch { /* 忽略损坏的状态文件 */ }
+  }
+  // 环境变量覆盖（调试/工具链用，不落盘）：BTKB_ROOT 指向的库优先于状态文件。
+  if (typeof process.env.BTK_ROOT === 'string' && process.env.BTK_ROOT.trim()) {
+    currentRoot = process.env.BTK_ROOT.trim()
+  }
+
+  function persistRoot(root) {
+    try {
+      writeFileSync(STATE_FILE, JSON.stringify({ root }, null, 2))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const kbListDomains = {
+    name: 'kb_list_domains',
+    description: 'List the domains (top-level folders) of the local knowledge base, each with its entry count. Call this first to discover what is available.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          domains: {
+            type: 'array',
+            items: {
+              type: 'object', additionalProperties: false,
+              properties: { id: { type: 'string' }, name: { type: 'string' }, count: { type: 'integer' } },
+              required: ['id', 'name', 'count'],
+            },
+          },
+        },
+        required: ['domains'],
+      },
+      render: (_a, value) => [{ type: 'text', text: value.domains.map(d => `- ${d.name} (${d.count})`).join('\n') || '(无知识域)' }],
+    },
+    async execute() {
+      const kb = await scanTopLevel(currentRoot)
+      return { domains: kb.domains.map(d => ({ id: d.id, name: d.name, count: d.count })) }
+    },
+  }
+
+  const kbListEntries = {
+    name: 'kb_list_entries',
+    description: 'List or search knowledge entries in the local knowledge base. Optionally filter by domain id (fast) and fuzzy-match a query against titles and summaries. Prefer a domain id from kb_list_domains for large libraries.',
+    parameters: {
+      type: 'object',
+      properties: {
+        domain: { type: 'string', description: 'Optional domain id from kb_list_domains; limits the scan to one domain.' },
+        query: { type: 'string', description: 'Optional search text; case-insensitive substring match on titles and summaries.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { entries: { type: 'array', items: entrySchema } }, required: ['entries'] },
+      render: (_a, value) => [{ type: 'text', text: value.entries.length === 0 ? '(无匹配条目)' : value.entries.map(e => `- [${e.domainName}] ${e.title} — ${e.summary}`).join('\n') }],
+    },
+    async execute(args) {
+      const query = typeof args.query === 'string' ? args.query : ''
+      const domainFilter = typeof args.domain === 'string' ? args.domain : ''
+      const domains = await scanFlatDomains(currentRoot, domainFilter)
+      const result = []
+      for (const domain of domains) {
+        for (const entry of domain.entries) {
+          if (matches(entry, query)) result.push(summarize(domain, entry))
+        }
+      }
+      return { entries: result }
+    },
+  }
+
+  const kbGetEntry = {
+    name: 'kb_get_entry',
+    description: 'Get one knowledge entry in full: content, backlinks, defects (empty/placeholder/broken-links/relative-dead) and git status.',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Entry id from kb_list_entries (its file path relative to the library root).' } },
+      required: ['id'], additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          id: { type: 'string' }, domain: { type: 'string' }, domainName: { type: 'string' },
+          title: { type: 'string' }, content: { type: 'string' },
+          tags: { type: 'array', items: { type: 'string' } },
+          backlinks: { type: 'array', items: { type: 'string' } },
+          brokenLinks: { type: 'array', items: { type: 'string' } },
+          relativeDead: { type: 'array', items: { type: 'string' } },
+          orphan: { type: 'boolean' }, empty: { type: 'boolean' }, placeholder: { type: 'boolean' },
+          staleMonths: { type: 'integer' }, git: { type: 'string' },
+          updatedAt: { type: 'string' }, status: { type: 'string' },
+        },
+        required: ['id', 'domain', 'domainName', 'title', 'content', 'tags', 'backlinks', 'updatedAt', 'status'],
+      },
+      render: (_a, value) => [{ type: 'text', text: [`# ${value.title}`, `(${value.domainName} · ${value.updatedAt} · git:${value.git})`, '', value.content, '', `反向链接: ${value.backlinks.join('、') || '—'}`, `断链: ${value.brokenLinks.join('、') || '—'}`].join('\n') }],
+    },
+    async execute(args) {
+      const entry = await readEntry(currentRoot, args.id)
+      if (!entry) throw new Error(`entry "${args.id}" not found`)
+      return entry
+    },
+  }
+
+  const kbListAnnotations = {
+    name: 'kb_list_annotations',
+    description: 'List annotations (highlights + comments + auto-comments) in the knowledge base. Optionally filter by entry id and origin (human/auto). This is the feedback layer for review direction; it never modifies library content.',
+    parameters: {
+      type: 'object',
+      properties: {
+        entry: { type: 'string', description: 'Optional entry id; filters annotations to one entry.' },
+        origin: { type: 'string', description: 'Optional origin filter: "human" (manual highlight+comment) or "auto" (auto-comment from inspection).' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { annotations: { type: 'array', items: annotationSchema } }, required: ['annotations'] },
+      render: (_a, value) => [{ type: 'text', text: value.annotations.length === 0 ? '(无标注)' : value.annotations.map(a => `- [${a.origin || 'human'}] ${a.comment || a.quote} (${a.file})`).join('\n') }],
+    },
+    async execute(args) {
+      const data = loadAnnotations()
+      let list = data.annotations
+      if (typeof args.entry === 'string' && args.entry) {
+        const file = join(currentRoot, args.entry)
+        list = list.filter(a => a.file === file)
+      }
+      if (typeof args.origin === 'string' && args.origin) {
+        list = list.filter(a => (a.origin || 'human') === args.origin)
+      }
+      return { annotations: list }
+    },
+  }
+
+  const kbListDefects = {
+    name: 'kb_list_defects',
+    description: 'List verified defects in the knowledge base with evidence (file, line, snippet), severity, explanation and probe relation (quadrant). Use quadrant="probe-blind" to find defects the rectification probe never looked at (outside its scope and not recorded), quadrant="probe-missed" for defects inside its scope but unrecorded. Call kb_posture first for the overview.',
+    parameters: {
+      type: 'object',
+      properties: {
+        quadrant: { type: 'string', enum: ['probe-blind', 'probe-missed', 'probe-known', 'no-baseline'], description: 'Filter by relation to the rectification probe.' },
+        domain: { type: 'string', description: 'Optional domain (top-level folder) filter.' },
+        family: { type: 'string', description: 'Optional defect family filter: empty/placeholder/broken-links/relative-dead/json-parse.' },
+        zone: { type: 'string', enum: ['active', 'archive', 'generated', 'vendor', 'scratch'], description: 'Optional zone filter; "active" is what deserves fixing now.' },
+        limit: { type: 'integer', description: 'Max defects to return (default 100).' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          total: { type: 'integer' },
+          returned: { type: 'integer' },
+          quadrants: { type: 'object', additionalProperties: { type: 'integer' } },
+          defects: {
+            type: 'array',
+            items: {
+              type: 'object', additionalProperties: false,
+              properties: {
+                id: { type: 'string' }, domain: { type: 'string' }, zone: { type: 'string' },
+                family: { type: 'string' }, label: { type: 'string' }, severity: { type: 'string' },
+                line: { type: 'integer' }, snippet: { type: 'string' }, targets: { type: 'array', items: { type: 'string' } },
+                candidates: { type: 'array', items: { type: 'string' } }, hint: { type: 'string' },
+                occurrences: { type: 'integer' }, beyondPreview: { type: 'boolean' },
+                why: { type: 'string' }, action: { type: 'string' },
+                quadrant: { type: 'string' }, inScope: { type: 'boolean' }, known: { type: 'boolean' },
+              },
+              required: ['id', 'domain', 'zone', 'family', 'severity', 'why', 'action', 'quadrant'],
+            },
+          },
+        },
+        required: ['total', 'returned', 'defects'],
+      },
+      render: (_a, value) => [{ type: 'text', text: value.defects.length === 0
+        ? '(无匹配缺陷)'
+        : value.defects.map(d => [
+          `- [${d.quadrant}] ${d.id}${d.line ? ':' + d.line : ''} · ${d.label}（${d.severity}）`,
+          d.snippet ? `  ${d.snippet}` : '',
+          `  判据：${d.why}`,
+          `  建议：${d.action}`,
+          d.hint ? `  ${d.hint}` : '',
+          (d.candidates && d.candidates.length && !d.hint) ? `  候选位置：${d.candidates.join('、')}` : '',
+        ].filter(Boolean).join('\n')).join('\n') }],
+    },
+    async execute(args) {
+      const data = await getPosture(currentRoot)
+      const limit = Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), 1000) : 100
+      let list = data.defects
+      if (args.quadrant) list = list.filter(d => d.probe.quadrant === args.quadrant)
+      if (args.domain) list = list.filter(d => d.domain === args.domain)
+      if (args.family) list = list.filter(d => d.family === args.family)
+      if (args.zone) list = list.filter(d => d.zone === args.zone)
+      const out = list.slice(0, limit).map(d => ({
+        id: d.id, domain: d.domain, zone: d.zone, family: d.family, label: d.label, severity: d.severity,
+        line: d.line, snippet: d.snippet, targets: d.targets || undefined,
+        candidates: d.candidates || undefined, hint: d.hint || undefined, occurrences: d.occurrences,
+        beyondPreview: d.beyondPreview, why: d.why, action: d.action,
+        quadrant: d.probe.quadrant, inScope: d.probe.inScope ?? null, known: d.probe.known,
+      }))
+      return { total: list.length, returned: out.length, quadrants: data.quadrants, defects: out }
+    },
+  }
+
+  const kbPosture = {
+    name: 'kb_posture',
+    description: 'Get the defect posture of the knowledge base: full-library deep scan summary (entries, defects by family/zone, suppressed noise counts) and the rectification probe coverage (scope entries vs out-of-scope entries, quadrant counts). Use it to see what state the library is really in before drilling into defects.',
+    parameters: {
+      type: 'object',
+      properties: { refresh: { type: 'boolean', description: 'Force a fresh scan instead of the cached result.' } },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          scannedAt: { type: 'string' },
+          totals: { type: 'object', additionalProperties: true },
+          probe: { type: 'object', additionalProperties: true },
+          quadrants: { type: 'object', additionalProperties: { type: 'integer' } },
+          families: { type: 'object', additionalProperties: { type: 'integer' } },
+          zones: { type: 'object', additionalProperties: { type: 'integer' } },
+          suppressed: { type: 'object', additionalProperties: { type: 'integer' } },
+          domains: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        },
+        required: ['scannedAt', 'totals', 'quadrants', 'families'],
+      },
+      render: (_a, value) => [{ type: 'text', text: [
+        `# 知识库缺陷态势 · ${value.scannedAt}`,
+        `条目 ${value.totals.entries} ｜ 缺陷 ${value.totals.defects} ｜ 跳过(超大) ${value.totals.skippedLarge} ｜ 深处才可见 ${value.totals.beyondPreview}`,
+        `探针：${value.probe.name} ｜ 视野内条目 ${value.probe.scopeEntries ?? '—'} ｜ 视野外 ${value.probe.outOfScopeEntries ?? '—'} ｜ 已知路径 ${value.probe.knownPaths}`,
+        `象限：盲区 ${value.quadrants['probe-blind']} ｜ 漏记 ${value.quadrants['probe-missed']} ｜ 已知 ${value.quadrants['probe-known']} ｜ 无基线 ${value.quadrants['no-baseline']}`,
+        `族：${Object.entries(value.families).map(([k, v]) => k + '=' + v).join(' ') || '—'}`,
+        `抑制（噪声未计入缺陷）：${Object.entries(value.suppressed).map(([k, v]) => k + '=' + v).join(' ') || '—'}`,
+      ].join('\n') }],
+    },
+    async execute(args) {
+      const data = await getPosture(currentRoot, args.refresh === true)
+      return {
+        scannedAt: data.scannedAt,
+        totals: data.totals,
+        probe: data.probe,
+        quadrants: data.quadrants,
+        families: data.families,
+        zones: data.zones,
+        suppressed: data.suppressed,
+        domains: data.domains.slice(0, 40),
+      }
+    },
+  }
+
+  ctx.effect(() => {
+    const dispose = [
+      ctx.tools.register(kbListDomains),
+      ctx.tools.register(kbListEntries),
+      ctx.tools.register(kbGetEntry),
+      ctx.tools.register(kbListAnnotations),
+      ctx.tools.register(kbListDefects),
+      ctx.tools.register(kbPosture),
+    ]
+    return () => { for (const d of dispose) d() }
+  }, 'beach-terminal-kb: kb tools')
+
+  ctx.effect(() => {
+    const dispose = [
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/source',
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'POST') {
+            let body
+            try { body = await request.json() } catch { return json(400, { error: 'invalid JSON body' }) }
+            const newRoot = typeof body.root === 'string' ? body.root.trim() : ''
+            if (!newRoot) return json(400, { error: 'root is required' })
+            try {
+              const st = await stat(newRoot)
+              if (!st.isDirectory()) return json(400, { error: 'path is not a directory' })
+            } catch {
+              return json(400, { error: 'directory not found' })
+            }
+            currentRoot = newRoot
+            const persisted = persistRoot(newRoot)
+            return json(200, { root: currentRoot, defaultRoot, persisted })
+          }
+          return json(200, { root: currentRoot, defaultRoot })
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/kb',
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          return json(200, await scanTopLevel(currentRoot))
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/children',
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          const url = new URL(request.url)
+          const relPath = url.searchParams.get('path') || '__root__'
+          return json(200, await listChildren(currentRoot, relPath))
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/entry',
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          const url = new URL(request.url)
+          const id = url.searchParams.get('id') || ''
+          const entry = await readEntry(currentRoot, id)
+          if (!entry) return json(404, { error: 'entry not found' })
+          return json(200, entry)
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/search',
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          const url = new URL(request.url)
+          const q = (url.searchParams.get('q') || '').trim()
+          const domain = url.searchParams.get('domain') || ''
+          if (q === '') return json(200, { entries: [] })
+          const domains = await scanFlatDomains(currentRoot, domain)
+          const result = []
+          for (const d of domains) {
+            for (const e of d.entries) {
+              if (matches(e, q)) result.push(summarize(d, e))
+            }
+          }
+          return json(200, { entries: result.slice(0, 200) })
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/changed',
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          const gitMap = await gitStatusMap(currentRoot)
+          const entries = []
+          for (const [relPath, code] of gitMap) {
+            if (!isSupported(relPath)) continue
+            const s = await buildFileSummary(join(currentRoot, relPath), currentRoot, gitMap)
+            if (s) entries.push(s)
+          }
+          entries.sort((a, b) => a.id.localeCompare(b.id))
+          return json(200, { entries })
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/posture',
+        methods: ['GET', 'POST', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          const url = new URL(request.url)
+          const force = request.method === 'POST' || url.searchParams.get('refresh') === '1'
+          try {
+            const data = await getPosture(currentRoot, force)
+            const limit = Number(url.searchParams.get('limit') || 0)
+            const payload = limit > 0 ? { ...data, defects: data.defects.slice(0, limit) } : data
+            return json(200, payload)
+          } catch (e) {
+            return json(500, { error: String(e && e.message ? e.message : e) })
+          }
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/prefs',
+        methods: ['GET', 'POST', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          if (request.method === 'GET') return json(200, { prefs: loadPrefs() })
+          let body = {}
+          try { body = await request.json() } catch { body = {} }
+          const patch = {}
+          // 只接受已知的数值型偏好，别让任意键落盘
+          if (body && typeof body === 'object') {
+            const w = Number(body.detailWidth)
+            if (Number.isFinite(w) && w >= 120 && w <= 4000) patch.detailWidth = Math.round(w)
+          }
+          const saved = savePrefs(patch)
+          return json(saved ? 200 : 500, { prefs: loadPrefs(), saved })
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/markings',
+        methods: ['GET', 'POST', 'DELETE'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const url = new URL(request.url)
+          const cfg = loadBaseline()
+          if (request.method === 'GET') {
+            return json(200, { markings: cfg.markings || [] })
+          }
+          if (request.method === 'POST') {
+            let body
+            try { body = await request.json() } catch { return json(400, { error: 'invalid JSON body' }) }
+            const path = typeof body.path === 'string' ? body.path.trim() : ''
+            if (!path) return json(400, { error: 'path is required' })
+            const marking = {
+              path,
+              family: typeof body.family === 'string' ? body.family : null,
+              state: typeof body.state === 'string' ? body.state : 'open',
+              note: typeof body.note === 'string' ? body.note.slice(0, 400) : '',
+              createdAt: new Date().toISOString(),
+            }
+            const next = { ...cfg, markings: [...(cfg.markings || []).filter(m => m.path !== path), marking] }
+            const saved = saveBaseline(next)
+            if (!saved) return json(500, { error: 'failed to write baseline file' })
+            postureCache = { root: null, at: 0, data: null }
+            return json(200, { marking, saved })
+          }
+          if (request.method === 'DELETE') {
+            const path = url.searchParams.get('path') || ''
+            const next = { ...cfg, markings: (cfg.markings || []).filter(m => m.path !== path) }
+            const saved = saveBaseline(next)
+            if (!saved) return json(500, { error: 'failed to write baseline file' })
+            postureCache = { root: null, at: 0, data: null }
+            return json(200, { ok: true })
+          }
+          return json(405, { error: 'method not allowed' })
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/inspect',
+        methods: ['POST', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          return json(200, await inspectLibrary(currentRoot))
+        },
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/beach-terminal-kb/annotations',
+        methods: ['GET', 'POST', 'DELETE'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const url = new URL(request.url)
+          if (request.method === 'GET') {
+            const entryId = url.searchParams.get('entry') || ''
+            const file = join(currentRoot, entryId)
+            const data = loadAnnotations()
+            return json(200, { annotations: data.annotations.filter(a => a.file === file) })
+          }
+          if (request.method === 'POST') {
+            let body
+            try { body = await request.json() } catch { return json(400, { error: 'invalid JSON body' }) }
+            const entryId = typeof body.id === 'string' ? body.id : ''
+            const quote = typeof body.quote === 'string' ? body.quote.trim() : ''
+            const comment = typeof body.comment === 'string' ? body.comment.trim() : ''
+            if (!entryId || !quote) return json(400, { error: 'id and quote are required' })
+            const file = join(currentRoot, entryId)
+            const data = loadAnnotations()
+            const ann = { id: randomUUID(), file, quote, comment, origin: 'human', createdAt: new Date().toISOString() }
+            data.annotations.push(ann)
+            saveAnnotations(data)
+            return json(200, { annotation: ann })
+          }
+          if (request.method === 'DELETE') {
+            const annId = url.searchParams.get('id') || ''
+            const data = loadAnnotations()
+            data.annotations = data.annotations.filter(a => a.id !== annId)
+            saveAnnotations(data)
+            return json(200, { ok: true })
+          }
+          return json(405, { error: 'method not allowed' })
+        },
+      }),
+    ]
+    return () => { for (const d of dispose) d() }
+  }, 'beach-terminal-kb: fetch routes')
+}
