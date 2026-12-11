@@ -11,7 +11,36 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const { useState, useCallback, useEffect, useRef } = React;
-    const h = React.createElement;
+
+    /**
+     * createElement 的薄包装：把「数组 children」摊平后作为一个列表传下去。
+     *
+     * 为什么要摊平：React.createElement(type, props, [a, b]) 会让 React 把 a、b 当成
+     * 一个**列表**，于是每个元素都必须带 key，否则控制台刷 "unique key prop" 警告。
+     * 摊平后仍是一个列表（key 协调照旧），但缺失的 key 会被就地补上：
+     *   · 已有 key（.map 出来的动态列表）→ 原样保留 ⇒ 按 key 协调不受影响
+     *   · 静态 children（无 key）→ 按位置补一个 ⇒ 不再触发警告
+     */
+    const rawCreateElement = React.createElement;
+    const h = (type, props, ...children) => {
+      const flat = [];
+      for (const child of children) {
+        if (Array.isArray(child)) {
+          for (const el of child) flat.push(el);
+        } else {
+          flat.push(child);
+        }
+      }
+      // 摊平成一个列表后，React 要求每个元素都有 key：
+      //   · 已有 key（.map 出来的动态列表）→ 原样保留 ⇒ 按 key 协调不受影响
+      //   · 缺 key（静态 children）→ 按位置补一个 ⇒ 不再触发警告
+      const keyed = flat.map((el, i) => {
+        if (el && typeof el === 'object' && el.props && el.key == null) return React.cloneElement(el, { key: '__k' + i });
+        return el;
+      });
+      // void 元素（input 等）不能带 children ⇒ 没有 children 时不传第三个参数
+      return keyed.length ? rawCreateElement(type, props, keyed) : rawCreateElement(type, props);
+    };
 
     const PANEL_ID = 'beach-terminal-kb';
     const NS = 'beachTerminalKb';
