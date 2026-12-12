@@ -80,6 +80,11 @@ _Avoid_: 忽略、过滤、白名单
 正文无法被选中时的兜底标注方式：手写引文与评论，走与「高亮并评论」相同的落库路径。
 _Avoid_: 补充输入、替代标注
 
+**路由层**（Route layer）:
+插件 Web 接口挂在宿主的**本地 web server**（`ctx.webServer`）上，不是远程连接层（`ctx.connection.fetch`）。
+客户端页面里的相对 URL 只打得到本地 web server；挂错层 ⇒ 面板永远「无法连接」。
+_Avoid_: 连接层、接口层、API 层
+
 **拖拽把手**（Resizer）:
 详情面板左侧的竖向把手，横向拖动改变面板宽度；宽度持久化到插件目录的 `.kb-prefs.json`（Host 侧写入，不受浏览器 origin 影响）。
 _Avoid_: 分割条、拖动条、宽度条

@@ -1394,7 +1394,9 @@ try {
 }
 
 export { Config }
-export const inject = ['tools', 'connection']
+// inject 必须声明 webServer：客户端页面里的 fetch('/api/...') 打到的是本地 web server。
+// 少了它 ⇒ ctx.inject(['webServer'], …) 永不回调 ⇒ 面板一律「接入失败」。
+export const inject = ['tools', 'webServer']
 
 // 导出扫描内核（供工具链/测试直接对任意库源跑同一套态势计算，不依赖运行时根目录）。
 export { scanPosture, loadBaseline, getPosture }
@@ -1659,6 +1661,206 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  /* ------------------------------------------------------------------
+   * Web 路由：挂到宿主的**本地 web server** 层（ctx.webServer）。
+   *
+   * 为什么不是 ctx.connection.fetch：connection 是「远程连接」层（给远程 API 用的），
+   * 客户端页面里的 fetch('/api/...') 打到的是本地 web server ⇒ 路由挂在 connection 上
+   * 等于没挂 ⇒ 客户端一律「接入失败 / 无法连接」。
+   * 官方插件（dsh-taskboard-epic / dsh-relationship-graph / dsh-synapse）都走 webServer。
+   * ------------------------------------------------------------------ */
+  const ROUTE_PREFIX = '/api/beach-terminal-kb/'
+
+  const sendJson = (res, status, payload) => {
+    const body = JSON.stringify(payload)
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(body),
+      'cache-control': 'no-store',
+    })
+    res.end(body)
+  }
+
+  const readBody = async (req) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const raw = Buffer.concat(chunks).toString('utf8')
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      return null
+    }
+  }
+
+  /** 单条路由处理。rel 是去掉前缀后的相对路径（不含前导斜杠）。 */
+  const handleRoute = async (rel, method, url, req, res) => {
+    switch (rel) {
+      case 'source': {
+        if (method === 'POST') {
+          const body = await readBody(req)
+          if (!body) return sendJson(res, 400, { error: 'invalid JSON body' })
+          const newRoot = typeof body.root === 'string' ? body.root.trim() : ''
+          if (!newRoot) return sendJson(res, 400, { error: 'root is required' })
+          try {
+            const st = await stat(newRoot)
+            if (!st.isDirectory()) return sendJson(res, 400, { error: 'path is not a directory' })
+          } catch {
+            return sendJson(res, 400, { error: 'directory not found' })
+          }
+          currentRoot = newRoot
+          const persisted = persistRoot(newRoot)
+          return sendJson(res, 200, { root: currentRoot, defaultRoot, persisted })
+        }
+        return sendJson(res, 200, { root: currentRoot, defaultRoot })
+      }
+      case 'kb':
+        return sendJson(res, 200, await scanTopLevel(currentRoot))
+      case 'children': {
+        const relPath = url.searchParams.get('path') || '__root__'
+        return sendJson(res, 200, await listChildren(currentRoot, relPath))
+      }
+      case 'entry': {
+        const id = url.searchParams.get('id') || ''
+        const entry = await readEntry(currentRoot, id)
+        if (!entry) return sendJson(res, 404, { error: 'entry not found' })
+        return sendJson(res, 200, entry)
+      }
+      case 'search': {
+        const q = (url.searchParams.get('q') || '').trim()
+        const domain = url.searchParams.get('domain') || ''
+        if (q === '') return sendJson(res, 200, { entries: [] })
+        const domains = await scanFlatDomains(currentRoot, domain)
+        const result = []
+        for (const d of domains) {
+          for (const e of d.entries) {
+            if (matches(e, q)) result.push(summarize(d, e))
+          }
+        }
+        return sendJson(res, 200, { entries: result.slice(0, 200) })
+      }
+      case 'changed': {
+        const gitMap = await gitStatusMap(currentRoot)
+        const entries = []
+        for (const [relPath, code] of gitMap) {
+          if (!isSupported(relPath)) continue
+          const s = await buildFileSummary(join(currentRoot, relPath), currentRoot, gitMap)
+          if (s) entries.push(s)
+        }
+        entries.sort((a, b) => a.id.localeCompare(b.id))
+        return sendJson(res, 200, { entries })
+      }
+      case 'posture': {
+        const force = method === 'POST' || url.searchParams.get('refresh') === '1'
+        try {
+          const data = await getPosture(currentRoot, force)
+          const limit = Number(url.searchParams.get('limit') || 0)
+          const payload = limit > 0 ? { ...data, defects: data.defects.slice(0, limit) } : data
+          return sendJson(res, 200, payload)
+        } catch (e) {
+          return sendJson(res, 500, { error: String((e && e.message) ? e.message : e) })
+        }
+      }
+      case 'prefs': {
+        if (method === 'POST') {
+          const body = await readBody(req)
+          if (!body) return sendJson(res, 400, { error: 'invalid JSON body' })
+          const patch = {}
+          // 只接受已知的数值型偏好，别让任意键落盘
+          const w = Number(body.detailWidth)
+          if (Number.isFinite(w) && w >= 120 && w <= 4000) patch.detailWidth = Math.round(w)
+          const saved = savePrefs(patch)
+          return sendJson(res, saved ? 200 : 500, { prefs: loadPrefs(), saved })
+        }
+        return sendJson(res, 200, { prefs: loadPrefs() })
+      }
+      case 'markings': {
+        const cfg = loadBaseline()
+        if (method === 'POST') {
+          const body = await readBody(req)
+          if (!body) return sendJson(res, 400, { error: 'invalid JSON body' })
+          const path = typeof body.path === 'string' ? body.path.trim() : ''
+          if (!path) return sendJson(res, 400, { error: 'path is required' })
+          const marking = {
+            path,
+            family: typeof body.family === 'string' ? body.family : null,
+            state: typeof body.state === 'string' ? body.state : 'open',
+            note: typeof body.note === 'string' ? body.note.slice(0, 400) : '',
+            createdAt: new Date().toISOString(),
+          }
+          const next = { ...cfg, markings: [...(cfg.markings || []).filter(m => m.path !== path), marking] }
+          const saved = saveBaseline(next)
+          if (!saved) return sendJson(res, 500, { error: 'failed to write baseline file' })
+          postureCache = { root: null, at: 0, data: null }
+          return sendJson(res, 200, { marking, saved })
+        }
+        if (method === 'DELETE') {
+          const path = url.searchParams.get('path') || ''
+          const next = { ...cfg, markings: (cfg.markings || []).filter(m => m.path !== path) }
+          const saved = saveBaseline(next)
+          if (!saved) return sendJson(res, 500, { error: 'failed to write baseline file' })
+          postureCache = { root: null, at: 0, data: null }
+          return sendJson(res, 200, { ok: true })
+        }
+        return sendJson(res, 200, { markings: cfg.markings || [] })
+      }
+      case 'inspect': {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
+        return sendJson(res, 200, await inspectLibrary(currentRoot))
+      }
+      case 'annotations': {
+        if (method === 'POST') {
+          const body = await readBody(req)
+          if (!body) return sendJson(res, 400, { error: 'invalid JSON body' })
+          const entryId = typeof body.id === 'string' ? body.id : ''
+          const quote = typeof body.quote === 'string' ? body.quote.trim() : ''
+          const comment = typeof body.comment === 'string' ? body.comment.trim() : ''
+          if (!entryId || !quote) return sendJson(res, 400, { error: 'id and quote are required' })
+          const file = join(currentRoot, entryId)
+          const data = loadAnnotations()
+          const ann = { id: randomUUID(), file, quote, comment, origin: 'human', createdAt: new Date().toISOString() }
+          data.annotations.push(ann)
+          saveAnnotations(data)
+          return sendJson(res, 200, { annotation: ann })
+        }
+        if (method === 'DELETE') {
+          const annId = url.searchParams.get('id') || ''
+          const data = loadAnnotations()
+          data.annotations = data.annotations.filter(a => a.id !== annId)
+          saveAnnotations(data)
+          return sendJson(res, 200, { ok: true })
+        }
+        const entryId = url.searchParams.get('entry') || ''
+        const file = join(currentRoot, entryId)
+        const data = loadAnnotations()
+        return sendJson(res, 200, { annotations: data.annotations.filter(a => a.file === file) })
+      }
+      default:
+        return sendJson(res, 404, { error: 'unknown endpoint: ' + rel })
+    }
+  }
+
+  ctx.inject(['webServer'], function (webCtx) {
+    webCtx.effect(function () {
+      const dispose = webCtx.webServer.register({
+        kind: 'prefix',
+        path: ROUTE_PREFIX,
+        async handler(req, res) {
+          const method = req.method || 'GET'
+          const url = new URL(req.url || '/', 'http://localhost')
+          const rel = decodeURIComponent(url.pathname.slice(ROUTE_PREFIX.length)) || ''
+          try {
+            await handleRoute(rel, method, url, req, res)
+          } catch (error) {
+            sendJson(res, 500, { error: String((error && error.message) || error) })
+          }
+        },
+      })
+      return dispose
+    }, 'beach-terminal-kb: web routes')
+  })
+
   ctx.effect(() => {
     const dispose = [
       ctx.tools.register(kbListDomains),
@@ -1671,223 +1873,5 @@ export function apply(ctx, config = {}) {
     return () => { for (const d of dispose) d() }
   }, 'beach-terminal-kb: kb tools')
 
-  ctx.effect(() => {
-    const dispose = [
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/source',
-        methods: ['GET', 'POST'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'POST') {
-            let body
-            try { body = await request.json() } catch { return json(400, { error: 'invalid JSON body' }) }
-            const newRoot = typeof body.root === 'string' ? body.root.trim() : ''
-            if (!newRoot) return json(400, { error: 'root is required' })
-            try {
-              const st = await stat(newRoot)
-              if (!st.isDirectory()) return json(400, { error: 'path is not a directory' })
-            } catch {
-              return json(400, { error: 'directory not found' })
-            }
-            currentRoot = newRoot
-            const persisted = persistRoot(newRoot)
-            return json(200, { root: currentRoot, defaultRoot, persisted })
-          }
-          return json(200, { root: currentRoot, defaultRoot })
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/kb',
-        methods: ['GET', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          return json(200, await scanTopLevel(currentRoot))
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/children',
-        methods: ['GET', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          const url = new URL(request.url)
-          const relPath = url.searchParams.get('path') || '__root__'
-          return json(200, await listChildren(currentRoot, relPath))
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/entry',
-        methods: ['GET', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          const url = new URL(request.url)
-          const id = url.searchParams.get('id') || ''
-          const entry = await readEntry(currentRoot, id)
-          if (!entry) return json(404, { error: 'entry not found' })
-          return json(200, entry)
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/search',
-        methods: ['GET', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          const url = new URL(request.url)
-          const q = (url.searchParams.get('q') || '').trim()
-          const domain = url.searchParams.get('domain') || ''
-          if (q === '') return json(200, { entries: [] })
-          const domains = await scanFlatDomains(currentRoot, domain)
-          const result = []
-          for (const d of domains) {
-            for (const e of d.entries) {
-              if (matches(e, q)) result.push(summarize(d, e))
-            }
-          }
-          return json(200, { entries: result.slice(0, 200) })
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/changed',
-        methods: ['GET', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          const gitMap = await gitStatusMap(currentRoot)
-          const entries = []
-          for (const [relPath, code] of gitMap) {
-            if (!isSupported(relPath)) continue
-            const s = await buildFileSummary(join(currentRoot, relPath), currentRoot, gitMap)
-            if (s) entries.push(s)
-          }
-          entries.sort((a, b) => a.id.localeCompare(b.id))
-          return json(200, { entries })
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/posture',
-        methods: ['GET', 'POST', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          const url = new URL(request.url)
-          const force = request.method === 'POST' || url.searchParams.get('refresh') === '1'
-          try {
-            const data = await getPosture(currentRoot, force)
-            const limit = Number(url.searchParams.get('limit') || 0)
-            const payload = limit > 0 ? { ...data, defects: data.defects.slice(0, limit) } : data
-            return json(200, payload)
-          } catch (e) {
-            return json(500, { error: String(e && e.message ? e.message : e) })
-          }
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/prefs',
-        methods: ['GET', 'POST', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          if (request.method === 'GET') return json(200, { prefs: loadPrefs() })
-          let body = {}
-          try { body = await request.json() } catch { body = {} }
-          const patch = {}
-          // 只接受已知的数值型偏好，别让任意键落盘
-          if (body && typeof body === 'object') {
-            const w = Number(body.detailWidth)
-            if (Number.isFinite(w) && w >= 120 && w <= 4000) patch.detailWidth = Math.round(w)
-          }
-          const saved = savePrefs(patch)
-          return json(saved ? 200 : 500, { prefs: loadPrefs(), saved })
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/markings',
-        methods: ['GET', 'POST', 'DELETE'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          const url = new URL(request.url)
-          const cfg = loadBaseline()
-          if (request.method === 'GET') {
-            return json(200, { markings: cfg.markings || [] })
-          }
-          if (request.method === 'POST') {
-            let body
-            try { body = await request.json() } catch { return json(400, { error: 'invalid JSON body' }) }
-            const path = typeof body.path === 'string' ? body.path.trim() : ''
-            if (!path) return json(400, { error: 'path is required' })
-            const marking = {
-              path,
-              family: typeof body.family === 'string' ? body.family : null,
-              state: typeof body.state === 'string' ? body.state : 'open',
-              note: typeof body.note === 'string' ? body.note.slice(0, 400) : '',
-              createdAt: new Date().toISOString(),
-            }
-            const next = { ...cfg, markings: [...(cfg.markings || []).filter(m => m.path !== path), marking] }
-            const saved = saveBaseline(next)
-            if (!saved) return json(500, { error: 'failed to write baseline file' })
-            postureCache = { root: null, at: 0, data: null }
-            return json(200, { marking, saved })
-          }
-          if (request.method === 'DELETE') {
-            const path = url.searchParams.get('path') || ''
-            const next = { ...cfg, markings: (cfg.markings || []).filter(m => m.path !== path) }
-            const saved = saveBaseline(next)
-            if (!saved) return json(500, { error: 'failed to write baseline file' })
-            postureCache = { root: null, at: 0, data: null }
-            return json(200, { ok: true })
-          }
-          return json(405, { error: 'method not allowed' })
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/inspect',
-        methods: ['POST', 'HEAD'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'HEAD') return new Response(null, { status: 200 })
-          return json(200, await inspectLibrary(currentRoot))
-        },
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/beach-terminal-kb/annotations',
-        methods: ['GET', 'POST', 'DELETE'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          const url = new URL(request.url)
-          if (request.method === 'GET') {
-            const entryId = url.searchParams.get('entry') || ''
-            const file = join(currentRoot, entryId)
-            const data = loadAnnotations()
-            return json(200, { annotations: data.annotations.filter(a => a.file === file) })
-          }
-          if (request.method === 'POST') {
-            let body
-            try { body = await request.json() } catch { return json(400, { error: 'invalid JSON body' }) }
-            const entryId = typeof body.id === 'string' ? body.id : ''
-            const quote = typeof body.quote === 'string' ? body.quote.trim() : ''
-            const comment = typeof body.comment === 'string' ? body.comment.trim() : ''
-            if (!entryId || !quote) return json(400, { error: 'id and quote are required' })
-            const file = join(currentRoot, entryId)
-            const data = loadAnnotations()
-            const ann = { id: randomUUID(), file, quote, comment, origin: 'human', createdAt: new Date().toISOString() }
-            data.annotations.push(ann)
-            saveAnnotations(data)
-            return json(200, { annotation: ann })
-          }
-          if (request.method === 'DELETE') {
-            const annId = url.searchParams.get('id') || ''
-            const data = loadAnnotations()
-            data.annotations = data.annotations.filter(a => a.id !== annId)
-            saveAnnotations(data)
-            return json(200, { ok: true })
-          }
-          return json(405, { error: 'method not allowed' })
-        },
-      }),
-    ]
-    return () => { for (const d of dispose) d() }
-  }, 'beach-terminal-kb: fetch routes')
+
 }

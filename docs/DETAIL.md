@@ -48,10 +48,18 @@
 
 探针视野与既有登记来自 `.kb-baseline.json`（`probe.scope` / `probe.reports` / `probe.markingSources` / `markings`）。没有基线文件时只报事实，不下「探针没深入」的结论。
 
+## 路由层
+
+Web 路由挂在宿主的**本地 web server**：`ctx.webServer.register({ kind: 'prefix', path: '/api/beach-terminal-kb/', handler(req, res) })`，
+并在 `package.json` 的 `inject` 里列出 `webServer`。
+`ctx.connection.fetch` 是「远程连接」层（给远程 API 用），**不是**本地 HTTP 入口 ——
+客户端页面里的 `fetch('/api/...')` 打不到它，挂在那里面板只会一直「接入失败」。
+
 ## 已知边界
 
 - 当前是「扫描 + 装载」最小版：域 = 顶层目录（根目录下散落文件归入「根目录」域）；`[[wikilink]]` 反向链接已能自动提取，但详情面板只显示计数，未做可点击跳转。
 - 搜索为当前域内的子串匹配，跨域全局检索尚未实现。
 - HTML 条目正文做了去标签纯文本化，排版样式不保留。
 - 态势深扫逐文件读全文：在万条量级的库上实测 12–16 秒（随磁盘与并发写入波动），结果缓存 120 秒；超过 2MB 的文件只登记不读（`skippedLarge` 计数上报）。
+- 库源（`.kb-source.json`）必须与基线里声明的探针视野、归档区等目录名一致：库源指到子目录而基线按工作区根目录写 ⇒ 视野全部落空，象限全为 0。
 - 「探针没深入」依赖基线配置声明的探针视野与既有登记；未配置则不下该结论。

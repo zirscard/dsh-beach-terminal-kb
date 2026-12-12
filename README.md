@@ -130,6 +130,15 @@
 - `kb_posture` —— 缺陷态势总览（含探针覆盖与象限计数）
 - `kb_list_defects` —— 按象限/域/族/区域列出带证据的缺陷
 
+## 路由挂载（易踩的坑）
+
+插件的 Web 路由挂在**宿主的本地 web server** 上（`ctx.webServer.register({ kind: 'prefix', path, handler })`），
+**不是** `ctx.connection.fetch` —— 那是「远程连接」层，给远程 API 用的。
+客户端页面里的 `fetch('/api/...')` 打到本地 web server ⇒ 路由若挂在 connection 层等于没挂，
+面板会一律显示「接入失败 / 无法连接」。
+
+同时 `package.json` 的 `inject` 必须列出 `webServer`，否则 `ctx.inject(['webServer'], …)` 永不回调。
+
 ## 已知边界
 
 - 当前为「扫描 + 装载」最小版：域 = 顶层目录；`[[wikilink]]` 反向链接已能自动提取，但详情面板只显示计数，未做可点击跳转
@@ -141,6 +150,8 @@
   从事件所在 root/document 读取选区，并且**只接受落在正文内的选区**（避免按钮文案被当成引文覆盖已选内容）；
   若宿主仍拦截文本选择，用「手动标注」兜底（功能不因此不可用）
 - 面板宽度持久化到插件目录的 `.kb-prefs.json`（Host 侧写入，不受 origin 影响）；同时在 `localStorage` 存一份快速缓存（键 `btkb.detailWidth`）。两者都不可用时只在本次会话生效
+- 库源由 `.kb-source.json` 指定（运行时写盘，不进版本库）；`Config.kbRoot` 只是首次启动的默认值，留空则显示空态
+- 态势的象限判定依赖基线里声明的探针视野；**库源必须与基线里的目录名一致**（例如基线按工作区根目录写，库源就别指到某个子目录，否则视野全部落空）
 
 ## License
 
