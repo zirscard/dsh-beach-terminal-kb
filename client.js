@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
   id: '@local/beach-terminal-kb',
   factory(require) {
     const React = require('react');
-    const { useState, useCallback, useEffect, useRef } = React;
+    const { useState, useCallback, useEffect, useRef, useMemo } = React;
 
     /**
      * createElement 的薄包装：把「数组 children」摊平后作为一个列表传下去。
@@ -54,6 +54,7 @@ window.__ModuleLoader__.load({
       posture: '/api/beach-terminal-kb/posture',
       prefs: '/api/beach-terminal-kb/prefs',
       annotations: '/api/beach-terminal-kb/annotations',
+      graph: '/api/beach-terminal-kb/graph',
     };
 
     // 原生目录选择器（apply 时从 uiWorkspace 取，不可用则退化为手动输入路径）
@@ -98,6 +99,20 @@ window.__ModuleLoader__.load({
       backlinksLabel: '反向链接',
       posture: '态势',
       postureScan: '全库深扫中…',
+      graph: '图谱',
+      graphLoading: '建图中…',
+      graphFailed: '图谱构建失败',
+      graphNodes: '节点',
+      graphEdges: '边',
+      graphOrphans: '孤立',
+      graphDangling: '未解析',
+      graphClusters: '连通分量',
+      graphCrossDomain: '跨域节点',
+      graphOnlyHubs: '只看枢纽',
+      graphHubs: '枢纽条目（度数最高）',
+      graphOrphanList: '孤立条目（无任何连接）',
+      graphDanglingList: '未解析链接',
+      graphHint: '悬停看连接关系，点击条目名直接打开',
       postureFailed: '态势扫描失败',
       quadLabel: '探针视野',
       quadBlind: '没深入',
@@ -118,6 +133,10 @@ window.__ModuleLoader__.load({
       suppressed: '已抑制噪声',
       deepOnly: '深处才可见',
       skippedLarge: '跳过超大',
+      snapshot: '快照',
+      snapshotClean: '扫描期间库无变化，结果可当基线',
+      snapshotDirty: '扫描期间库在变，结果只是那一刻的快照',
+      snapshotDrift: '新增 {a} · 删除 {d} · 改内容 {m}',
       whyLabel: '判据',
       actionLabel: '建议动作',
       candidateLabel: '候选位置',
@@ -170,6 +189,20 @@ window.__ModuleLoader__.load({
       backlinksLabel: 'Backlinks',
       posture: 'Posture',
       postureScan: 'Deep-scanning library…',
+      graph: 'Graph',
+      graphLoading: 'Building graph…',
+      graphFailed: 'Graph build failed',
+      graphNodes: 'Nodes',
+      graphEdges: 'Edges',
+      graphOrphans: 'Orphans',
+      graphDangling: 'Unresolved',
+      graphClusters: 'Components',
+      graphCrossDomain: 'Cross-domain',
+      graphOnlyHubs: 'Hubs only',
+      graphHubs: 'Hub entries (highest degree)',
+      graphOrphanList: 'Orphan entries (no links)',
+      graphDanglingList: 'Unresolved links',
+      graphHint: 'Hover to see connections, click an entry to open it',
       postureFailed: 'Posture scan failed',
       quadLabel: 'Probe scope',
       quadBlind: 'Not dug',
@@ -190,6 +223,10 @@ window.__ModuleLoader__.load({
       suppressed: 'Noise suppressed',
       deepOnly: 'Deep-only',
       skippedLarge: 'Skipped (large)',
+      snapshot: 'Snapshot',
+      snapshotClean: 'Library unchanged during the scan — result is a valid baseline',
+      snapshotDirty: 'Library changed during the scan — result is only a snapshot of that moment',
+      snapshotDrift: 'added {a} · removed {d} · modified {m}',
       whyLabel: 'Why',
       actionLabel: 'Action',
       candidateLabel: 'Candidates',
@@ -440,6 +477,35 @@ window.__ModuleLoader__.load({
 .btkb-coverage { display: flex; align-items: center; gap: 10px; font-family: var(--ds-font-mono); font-size: 10px; color: var(--ds-muted); }
 .btkb-coverage-line { flex: 1; height: 4px; border-radius: 2px; background: var(--ds-border); overflow: hidden; }
 .btkb-coverage-line span { display: block; height: 100%; background: var(--ds-signal); }
+.btkb-snapshot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; font-size: 11px; color: var(--ds-muted); font-family: var(--ds-font-mono); }
+.btkb-snapshot-tag { padding: 1px 5px; border: 1px solid var(--ds-border); border-radius: 2px; }
+.btkb-snapshot.is-dirty { color: #d29922; }
+.btkb-snapshot.is-dirty .btkb-snapshot-tag { border-color: #d29922; }
+.btkb-snapshot-time { color: var(--ds-muted); opacity: 0.75; }
+
+/* ---- 知识图谱 ---- */
+.btkb-graph { display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
+.btkb-graph-stats { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--ds-muted); font-family: var(--ds-font-mono); }
+.btkb-graph-stats button { margin-left: auto; }
+.btkb-graph-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 10px; color: var(--ds-muted); }
+.btkb-graph-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+.btkb-graph-legend-item i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.btkb-graph-canvas { position: relative; flex: 1; min-height: 420px; background: rgba(255,255,255,0.02); border: 1px solid var(--ds-border); border-radius: 6px; overflow: hidden; }
+.btkb-graph-svg { display: block; width: 100%; height: 100%; }
+.btkb-graph-edge { stroke: #3a4353; stroke-width: 1; }
+.btkb-graph-edge.is-active { stroke: var(--ds-signal); stroke-width: 1.6; }
+.btkb-graph-edge.is-dim { stroke: #232a34; }
+.btkb-graph-node { stroke: #0d1117; stroke-width: 1; cursor: pointer; }
+.btkb-graph-node.is-dim { opacity: 0.25; }
+.btkb-graph-tip { position: absolute; left: 8px; bottom: 6px; font-size: 10px; color: var(--ds-muted); font-family: var(--ds-font-mono); pointer-events: none; max-width: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btkb-graph-side { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; max-height: 190px; overflow: auto; }
+.btkb-graph-side-sec h4 { margin: 0 0 4px; font-size: 11px; color: var(--ds-muted); font-weight: normal; text-transform: uppercase; letter-spacing: 0.08em; }
+.btkb-graph-list { list-style: none; margin: 0; padding: 0; font-size: 11px; font-family: var(--ds-font-mono); }
+.btkb-graph-list li { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
+.btkb-graph-list button { background: none; border: none; color: var(--ds-text); cursor: pointer; padding: 0; font: inherit; text-align: left; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btkb-graph-list button:hover { color: var(--ds-signal); text-decoration: underline; }
+.btkb-graph-badge { color: var(--ds-muted); font-size: 10px; }
+.btkb-graph-dang { color: #d29922; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `;
 
     function highlightText(text, query) {
@@ -779,6 +845,118 @@ window.__ModuleLoader__.load({
       ]);
     }
 
+    /**
+     * 知识图谱视图。
+     *
+     * 渲染的是服务端算好的力导向布局坐标（客户端不重算 ⇒ 大图也不卡）。
+     * 只画「有连接的节点」——孤立点没有连线，在图上是一堆散点，噪声大于信号；
+     * 它们的数量在统计条里如实显示，点「孤立点」列表能逐条跳进去。
+     */
+    function GraphView({ data, onSelect, t }) {
+      const stats = data.stats || {};
+      const positions = data.positions || {};
+      const nodes = data.nodes || [];
+      const edges = data.edges || [];
+      const [hover, setHover] = useState(null);
+      const [onlyHubs, setOnlyHubs] = useState(false);
+
+      // 邻接表（点选高亮用）
+      const adj = useMemo(() => {
+        const m = new Map();
+        for (const e of edges) {
+          if (!m.has(e.from)) m.set(e.from, new Set());
+          if (!m.has(e.to)) m.set(e.to, new Set());
+          m.get(e.from).add(e.to);
+          m.get(e.to).add(e.from);
+        }
+        return m;
+      }, [edges]);
+
+      const W = 1200, H = 760;
+      const placed = nodes.filter(n => positions[n.id]);
+      const maxDeg = Math.max(1, ...placed.map(n => n.degree));
+      const hubSet = new Set((data.hubs || []).slice(0, 12).map(h => h.id));
+      const shown = onlyHubs ? placed.filter(n => hubSet.has(n.id)) : placed;
+
+      // 颜色：按域分色，枢纽加亮
+      const domains = [...new Set(placed.map(n => n.domain))];
+      const dColor = new Map();
+      const PALETTE = ['#4a9eff', '#ff8f3f', '#3fbf7f', '#c86bff', '#ff5a7a', '#ffd23f', '#4ad9d9', '#ff9ec7', '#9ee493', '#d4a373'];
+      domains.forEach((d, i) => dColor.set(d, PALETTE[i % PALETTE.length]));
+      const baseColor = '#4a5568';
+
+      const nb = hover ? adj.get(hover) : null;
+
+      return h('div', { className: 'btkb-graph' }, [
+        h('div', { className: 'btkb-graph-stats' }, [
+          h('span', null, t('graphNodes') + ' ' + (stats.nodes || 0)),
+          h('span', null, t('graphEdges') + ' ' + (stats.edges || 0)),
+          h('span', null, t('graphOrphans') + ' ' + (stats.orphans || 0)),
+          h('span', null, t('graphDangling') + ' ' + (stats.dangling || 0)),
+          h('span', null, t('graphClusters') + ' ' + (stats.clusters || 0)),
+          h('span', null, t('graphCrossDomain') + ' ' + (stats.crossDomainNodes || 0)),
+          h('button', {
+            type: 'button', className: 'btkb-toggle' + (onlyHubs ? ' is-on' : ''),
+            onClick: () => setOnlyHubs(!onlyHubs),
+          }, t('graphOnlyHubs')),
+        ]),
+        h('div', { className: 'btkb-graph-legend' },
+          domains.slice(0, 10).map((d, i) => h('span', { className: 'btkb-graph-legend-item', key: 'lg-' + d },
+            [h('i', { style: { background: PALETTE[i % PALETTE.length] } }), h('span', null, d)]))),
+        h('div', { className: 'btkb-graph-canvas' }, [
+          h('svg', { width: '100%', viewBox: '0 0 ' + W + ' ' + H, className: 'btkb-graph-svg' }, [
+            // 边
+            h('g', null, edges.map((e, i) => {
+              const a = positions[e.from], b = positions[e.to];
+              if (!a || !b) return null;
+              const active = hover && (e.from === hover || e.to === hover);
+              return h('line', {
+                key: 'e' + i, x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+                className: 'btkb-graph-edge' + (active ? ' is-active' : (hover ? ' is-dim' : '')),
+              });
+            }).filter(Boolean)),
+            // 节点
+            h('g', null, shown.map(n => {
+              const p = positions[n.id];
+              const r = 4 + Math.round(9 * (n.degree / maxDeg));
+              const active = !hover || n.id === hover || (nb && nb.has(n.id));
+              const fill = hubSet.has(n.id) ? '#ff8f3f' : (dColor.get(n.domain) || baseColor);
+              return h('circle', {
+                key: 'n' + n.id, cx: p.x, cy: p.y, r,
+                fill, className: 'btkb-graph-node' + (active ? '' : ' is-dim'),
+                onMouseEnter: () => setHover(n.id),
+                onMouseLeave: () => setHover(null),
+                onClick: () => onSelect && onSelect(n.id),
+              });
+            })),
+          ]),
+          h('div', { className: 'btkb-graph-tip' }, hover
+            ? (nodes.find(n => n.id === hover) || {}).id || ''
+            : t('graphHint')),
+        ]),
+        h('div', { className: 'btkb-graph-side' }, [
+          h('div', { className: 'btkb-graph-side-sec' }, [
+            h('h4', null, t('graphHubs')),
+            h('ul', { className: 'btkb-graph-list' }, (data.hubs || []).slice(0, 10).map(x =>
+              h('li', { key: 'hub-' + x.id }, [
+                h('button', { type: 'button', onClick: () => onSelect && onSelect(x.id) }, x.id),
+                h('span', { className: 'btkb-graph-badge' }, 'deg ' + x.degree),
+              ]))),
+          ]),
+          h('div', { className: 'btkb-graph-side-sec' }, [
+            h('h4', null, t('graphOrphanList') + ' (' + (data.orphans || []).length + ')'),
+            h('ul', { className: 'btkb-graph-list' }, (data.orphans || []).slice(0, 12).map(x =>
+              h('li', { key: 'orp-' + x }, h('button', { type: 'button', onClick: () => onSelect && onSelect(x) }, x)))),
+          ]),
+          (data.dangling || []).length ? h('div', { className: 'btkb-graph-side-sec' }, [
+            h('h4', null, t('graphDanglingList') + ' (' + (data.dangling || []).length + ')'),
+            h('ul', { className: 'btkb-graph-list' }, (data.dangling || []).slice(0, 12).map((x, i) =>
+              h('li', { key: 'dng-' + i }, h('span', { className: 'btkb-graph-dang' }, x.from + ' → ' + x.target)))),
+          ]) : null,
+        ].filter(Boolean)),
+      ]);
+    }
+
     function PostureView({ data, filters, setFilters, selectedId, onSelect, t }) {
       const totals = data.totals || {};
       const quadrants = data.quadrants || {};
@@ -800,7 +978,8 @@ window.__ModuleLoader__.load({
       const outEntries = probe.outOfScopeEntries || 0;
       const totalEntries = scopeEntries + outEntries;
       const scopePct = totalEntries > 0 ? Math.round((scopeEntries / totalEntries) * 100) : 0;
-      const suppressedTotal = Object.values(data.suppressed || {}).reduce((a, b) => a + (b || 0), 0);
+      const suppressedTotal = Object.values(data.suppressed || {}).reduce((a, b) => a + (b || 0), 0)
+      const snap = data.snapshot || null;
 
       const quadItems = [
         { id: 'probe-blind', label: t('quadBlind') },
@@ -848,7 +1027,14 @@ window.__ModuleLoader__.load({
             h('div', { className: 'btkb-coverage-line' }, [h('span', { style: { width: scopePct + '%' } })]),
             h('span', null, scopePct + '%'),
           ]),
-        ]),
+          snap ? h('div', { className: 'btkb-snapshot' + (snap.concurrent ? ' is-dirty' : '') }, [
+            h('span', { className: 'btkb-snapshot-tag' }, t('snapshot')),
+            h('span', null, snap.concurrent
+              ? t('snapshotDirty') + '（' + t('snapshotDrift', { a: snap.drift?.added ?? 0, d: snap.drift?.removed ?? 0, m: snap.drift?.modified ?? 0 }) + '）'
+              : t('snapshotClean')),
+            h('span', { className: 'btkb-snapshot-time' }, (snap.startedAt || '').slice(11, 19) + '→' + (snap.finishedAt || '').slice(11, 19)),
+          ]) : null,
+        ].filter(Boolean)),
 
         // L1 · 象限（与探针的关系）
         h(PostureCard, { key: 'quad', title: t('quadLabel'), extra: probe.name || '' }, [
@@ -1159,6 +1345,10 @@ window.__ModuleLoader__.load({
       const [posture, setPosture] = useState(null);
       const [postureBusy, setPostureBusy] = useState(false);
       const [postureMode, setPostureMode] = useState(false);
+      const [graphMode, setGraphMode] = useState(false);
+      const [graph, setGraph] = useState(null);
+      const [graphBusy, setGraphBusy] = useState(false);
+      const [graphMsg, setGraphMsg] = useState('');
       const [postureMsg, setPostureMsg] = useState('');
       const [pFilters, setPFilters] = useState({ quadrant: '', family: '', zone: '', domain: '' });
       const loadedRef = useRef(new Set());
@@ -1307,6 +1497,23 @@ window.__ModuleLoader__.load({
           .catch(() => { setPostureBusy(false); setPostureMsg(t('postureFailed')); });
       }, [postureMode, posture, t]);
 
+      // 知识图谱（与服务端同一套解析口径；布局在服务端算，客户端只渲染）
+      const toggleGraph = useCallback(() => {
+        if (graphMode) { setGraphMode(false); return; }
+        setGraphMode(true);
+        setPostureMode(false);
+        setChangedOnly(false);
+        setQuery('');
+        setSearchResults(null);
+        if (graph) return;
+        setGraphBusy(true);
+        setGraphMsg(t('graphLoading'));
+        fetch(API.graph)
+          .then(r => r.json())
+          .then(data => { setGraph(data); setGraphBusy(false); setGraphMsg('') })
+          .catch(() => { setGraphBusy(false); setGraphMsg(t('graphFailed')) });
+      }, [graphMode, graph, t]);
+
       // 文本选中捕获
       // 宿主（DSH）默认对多数区域 user-select:none，且面板可能渲染在 shadow root 里 ⇒
       // ① 显式允许正文可选（CSS）；② 从事件所在文档/根节点取选区，而不是只认 window；
@@ -1394,7 +1601,13 @@ window.__ModuleLoader__.load({
       const treeState = { childrenByPath, expanded, toggleFolder, selectFile, selectedEntryId };
 
       let centerContent;
-      if (postureMode) {
+      if (graphMode) {
+        centerContent = graphBusy
+          ? h('div', { className: 'btkb-treeloading' }, graphMsg || t('graphLoading'))
+          : graph
+            ? h(GraphView, { data: graph, onSelect: selectFile, t })
+            : h('div', { className: 'btkb-treeloading' }, t('graphFailed'));
+      } else if (postureMode) {
         centerContent = postureBusy
           ? h('div', { className: 'btkb-treeloading' }, postureMsg || t('postureScan'))
           : posture
@@ -1428,6 +1641,7 @@ window.__ModuleLoader__.load({
               }),
               h('button', { type: 'button', className: 'btkb-toggle' + (changedOnly ? ' is-on' : ''), onClick: toggleChanged }, t('changedOnly')),
               h('button', { type: 'button', className: 'btkb-toggle' + (postureMode ? ' is-on' : ''), onClick: togglePosture, disabled: postureBusy }, postureBusy ? t('postureScan') : t('posture')),
+              h('button', { type: 'button', className: 'btkb-toggle' + (graphMode ? ' is-on' : ''), onClick: toggleGraph, disabled: graphBusy }, graphBusy ? t('graphLoading') : t('graph')),
             ]),
             h('div', { className: 'btkb-center-scroll' }, centerContent),
           ]),

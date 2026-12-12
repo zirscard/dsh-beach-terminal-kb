@@ -80,6 +80,14 @@ _Avoid_: 忽略、过滤、白名单
 正文无法被选中时的兜底标注方式：手写引文与评论，走与「高亮并评论」相同的落库路径。
 _Avoid_: 补充输入、替代标注
 
+**知识图谱**（Knowledge graph）:
+把库画成关系图：节点=条目，边=**真实存在**的链接。与 Obsidian 口径对齐（只索引 Markdown 笔记、不索引点开头目录、两种链接语法都收、裸文件名走全库同名查找、frontmatter 只作属性不建边）。
+_Avoid_: 关系图、链接图、拓扑图
+
+**快照语义**（Snapshot semantics）:
+深扫结果必须标注「这是什么时候的库」。`snapshot.drift` 报告扫描期间库变了多少处；`concurrent=true` 时结果只是那一刻的快照，不当基线用。
+_Avoid_: 实时状态、当前状态
+
 **路由层**（Route layer）:
 插件 Web 接口挂在宿主的**本地 web server**（`ctx.webServer`）上，不是远程连接层（`ctx.connection.fetch`）。
 客户端页面里的相对 URL 只打得到本地 web server；挂错层 ⇒ 面板永远「无法连接」。

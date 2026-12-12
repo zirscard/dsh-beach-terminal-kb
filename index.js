@@ -15,7 +15,8 @@
 
 import { readFile, readdir, stat, open } from 'node:fs/promises'
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs'
-import { join, relative, basename, sep, dirname } from 'node:path'
+import { buildGraph, layoutGraph, buildCanvas } from './graph.js'
+import { join, relative, basename, sep, dirname, extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -59,6 +60,14 @@ const PREFS_FILE = join(PLUGIN_DIR, '.kb-prefs.json')
 
 /** 深度扫描上限：超过此大小的文件只登记不读（沉默即无知，必须报 skipped）。 */
 const DEEP_READ_MAX = 2 * 1024 * 1024
+/**
+ * 参与知识图谱的扩展名。
+ *
+ * **只收 Markdown** —— 这是 Obsidian 的语义：Obsidian 只把 .md/.markdown 当笔记，
+ * .txt 不是笔记、也不进它的图谱。实测本库模型产出里的提取文本是 .txt，
+ * 若把它们算进来会产生 22000+ 条「假悬挂」（Obsidian 自己一条都不报）。
+ */
+const GRAPH_EXT = new Set(['.md', '.markdown'])
 
 /** 自动评论单次写入上限：超过就计数上报（不静默截断）。 */
 const AUTO_COMMENT_CAP = 200
@@ -973,7 +982,18 @@ function mkDefect(family, line, snippet, meta, extra = {}) {
 async function scanOneFile(kbRoot, fp, cfg, index, byBase) {
   const id = relative(kbRoot, fp).split(sep).join('/')
   const name = basename(fp)
-  const st = await stat(fp)
+  // ⚠ 文件可能在 readdir 与 stat 之间被删（并发写/清理任务）⇒ stat 会抛 ENOENT。
+  //    这里必须兜住，否则整个扫描抛错中断（实测：并发写时扫描整个死掉）。
+  let st
+  try {
+    st = await stat(fp)
+  } catch {
+    return {
+      id, name, size: 0, skipped: true, reason: 'vanished',
+      defects: [], suppressed: { placeholderProse: 0, placeholderCellNoHit: 0, placeholderColumnName: 0, wikilinkShape: 0, relativeNonPath: 0, relativeRootRelative: 0 },
+      domain: domainOfId(id),
+    }
+  }
   const defects = []
   const suppressed = { placeholderProse: 0, placeholderCellNoHit: 0, placeholderColumnName: 0, wikilinkShape: 0, relativeNonPath: 0, relativeRootRelative: 0 }
   let skipped = false
@@ -985,7 +1005,8 @@ async function scanOneFile(kbRoot, fp, cfg, index, byBase) {
   }
   if (st.size > DEEP_READ_MAX) {
     skipped = true
-    return { id, name, size, skipped, reason: 'too-large', defects, suppressed, domain: domainOfId(id) }
+    // 仍要记指纹：否则它会被漂移比对误判成「期间被删」
+    return { id, name, size, mtimeMs: st.mtimeMs, skipped, reason: 'too-large', defects, suppressed, domain: domainOfId(id) }
   }
 
   let raw = ''
@@ -1147,7 +1168,104 @@ async function scanOneFile(kbRoot, fp, cfg, index, byBase) {
   for (const d of defects) {
     if (d.line && d.line <= masked.length && offsets[d.line - 1] >= PREVIEW_BYTES) d.beyondPreview = true
   }
-  return { id, name, size, skipped, defects, suppressed, domain: domainOfId(id) }
+  return { id, name, size, mtimeMs: st.mtimeMs, skipped, defects, suppressed, domain: domainOfId(id) }
+}
+
+/**
+ * 扫描期间库变了多少？—— 精确比对（不靠 IO 错误计数，那个口径会漏掉「内容被改」）。
+ * 成本：一次目录遍历 + 一轮 stat（实测 6 万文件 ≈ 1 秒，相对 12–16 秒的扫描可接受）。
+ * @param before Map<id, {mtimeMs, size}> 扫描开始时读到的条目指纹
+ */
+async function measureDrift(kbRoot, cfg, before) {
+  const errors = { readdirFailures: 0 }
+  const files = await collectAllFilesForScan(kbRoot, cfg, errors)
+  const after = new Map()
+  for (const fp of files) {
+    const id = relative(kbRoot, fp).split(sep).join('/')
+    try {
+      const st = await stat(fp)
+      after.set(id, { mtimeMs: st.mtimeMs, size: st.size })
+    } catch { /* 期间被删 ⇒ 记进 removed */ }
+  }
+  let added = 0, removed = 0, modified = 0
+  for (const [id, v] of after) {
+    const b = before.get(id)
+    if (!b) { added++; continue }
+    if (b.mtimeMs !== v.mtimeMs || b.size !== v.size) modified++
+  }
+  for (const id of before.keys()) if (!after.has(id)) removed++
+  return {
+    added, removed, modified,
+    total: added + removed + modified,
+    readdirFailures: errors.readdirFailures,
+  }
+}
+
+/**
+ * 知识图谱：两种链接语法都收（wikilink + markdown 相对路径），frontmatter 作属性。
+ *
+ * 口径纪律：
+ *   - 边只连真实存在的条目；指向不存在目标的是 dangling（单独计数，不进图）
+ *   - frontmatter 的 project_id / doc_class 等只作属性，不建边（避免造出假的连接）
+ *   - 统计一律带分母
+ */
+let graphCache = { root: null, key: null, at: 0, data: null, positions: null }
+
+async function getGraph(kbRoot, cfg, opts = {}) {
+  const domain = opts.domain || ''
+  const maxNodes = Math.max(50, Math.min(4000, Number(opts.maxNodes) || 1200))
+  // 范围：默认只画「知识区」（活跃 + 在途），**排除生成区与归档区** ——
+  // 生成物里是提取文本与表格（带 M3 段落锚点），归档区是历史快照；
+  // 把它们画进「知识图谱」会把图谱的信号冲掉。被排除的量会如实上报，不静默丢弃。
+  const scope = opts.scope || 'knowledge'
+  const scopeZones = scope === 'all' ? null : new Set(scope === 'active' ? ['active'] : ['active', 'scratch'])
+  // Obsidian 默认**不索引点开头的目录**（.scratch / .rsi / .git …）⇒
+  // 那些目录里的文件在 Obsidian 里不存在，指向它们的链接在 Obsidian 里也是未解析。
+  // 图谱默认跟 Obsidian 对齐（hidden='exclude'）；includeHidden=true 才把隐藏目录纳入。
+  const includeHidden = opts.hidden === 'include'
+  const errors = { readdirFailures: 0 }
+  const allFiles = await collectAllFilesForScan(kbRoot, cfg, errors)
+  const relOf = (fp) => relative(kbRoot, fp).split(sep).join('/')
+  const isHiddenPath = (rel) => rel.split('/').some(seg => seg.startsWith('.'))
+  const domainScoped = (domain ? allFiles.filter(fp => relOf(fp).startsWith(domain + '/')) : allFiles)
+    .filter(fp => includeHidden || !isHiddenPath(relOf(fp)))
+  const scoped = scopeZones ? domainScoped.filter(fp => scopeZones.has(zoneOf(relOf(fp), cfg))) : domainScoped
+  const excludedByScope = domainScoped.length - scoped.length
+
+  const contentOf = new Map()
+  const idOf = new Map()
+  for (const fp of scoped) {
+    const id = relative(kbRoot, fp).split(sep).join('/')
+    idOf.set(id, fp)
+  }
+  // 只读参与图谱的文本条目；二进制/超大跳过（它们不会有链接）
+  for (const [id, fp] of idOf) {
+    try {
+      const st = await stat(fp)
+      if (st.size > DEEP_READ_MAX) continue
+      if (!GRAPH_EXT.has(extname(fp).toLowerCase())) continue
+      contentOf.set(id, await readFile(fp, 'utf8'))
+    } catch { /* 期间被删 ⇒ 跳过 */ }
+  }
+
+  const graph = await buildGraph(kbRoot, [...idOf.keys()], contentOf)
+  // 布局只对「有连接」的节点做（孤立点没有位置意义）
+  const linked = new Set()
+  for (const e of graph.edges) { linked.add(e.from); linked.add(e.to) }
+  const layoutIds = [...linked].slice(0, maxNodes)
+  const positions = layoutGraph(graph, layoutIds, { width: 1400, height: 900 })
+
+  return {
+    root: kbRoot,
+    domain,
+    scope,
+    excludedByScope,
+    graph,
+    positions: Object.fromEntries(positions),
+    // 布局覆盖了多少（没覆盖的节点在图上没坐标）
+    layoutCoverage: { positioned: positions.size, connected: linked.size, total: graph.nodes.length },
+    errors,
+  }
 }
 
 /**
@@ -1155,7 +1273,10 @@ async function scanOneFile(kbRoot, fp, cfg, index, byBase) {
  * 覆盖三件事：① 缺陷是否真（去噪 + 取证）② 缺陷在哪（域/区）③ 探针有没有深入（象限）。
  */
 async function scanPosture(kbRoot, cfg) {
-  const scanErrors = { readdirFailures: 0, readFailures: 0 }
+  // 快照语义：结果永远标注「基于哪个时刻的库」，并报告扫描期间库发生的变动。
+  // 没有这个，任何结论都无法回答「这是在写了一半的库上算出来的吗」。
+  const startedAt = new Date().toISOString()
+  const scanErrors = { readdirFailures: 0, readFailures: 0, vanished: 0 }
   const files = await collectAllFilesForScan(kbRoot, cfg, scanErrors)
   const index = await buildWikiIndex(kbRoot, files)
   const byBase = new Map()
@@ -1175,6 +1296,7 @@ async function scanPosture(kbRoot, cfg) {
   let inScopeEntries = 0
   let outScopeEntries = 0
   let beyondPreview = 0
+  const fingerprints = new Map()   // 扫描时读到的每个条目指纹（用于事后漂移比对）
 
   for (const fp of files) {
     const id = relative(kbRoot, fp).split(sep).join('/')
@@ -1185,8 +1307,10 @@ async function scanPosture(kbRoot, cfg) {
     else if (scopeHit === false) outScopeEntries++
 
     const res = await scanOneFile(kbRoot, fp, cfg, index, byBase)
+    if (res.mtimeMs) fingerprints.set(res.id, { mtimeMs: res.mtimeMs, size: res.size })
     if (res.skipped) {
       if (res.reason === 'read-failed') scanErrors.readFailures++
+      else if (res.reason === 'vanished') scanErrors.vanished++
       else skippedLarge++
       if (skippedFiles.length < 50) skippedFiles.push({ id: res.id, size: res.size, reason: res.reason || 'read-failed' })
     }
@@ -1253,9 +1377,31 @@ async function scanPosture(kbRoot, cfg) {
     return a.id.localeCompare(b.id)
   })
 
+  const finishedAt = new Date().toISOString()
+  // 精确漂移：扫描期间库真的变了多少处（新增/删除/改内容）
+  let drift = { added: 0, removed: 0, modified: 0, total: 0, readdirFailures: 0 }
+  try {
+    drift = await measureDrift(kbRoot, cfg, fingerprints)
+  } catch {
+    drift.total = (scanErrors.vanished || 0) + (scanErrors.readFailures || 0)
+    drift.readdirFailures = scanErrors.readdirFailures || 0
+  }
   return {
     root: kbRoot,
-    scannedAt: new Date().toISOString(),
+    scannedAt: finishedAt,
+    snapshot: {
+      startedAt,
+      finishedAt,
+      durationMs: Math.max(0, new Date(finishedAt).getTime() - new Date(startedAt).getTime()),
+      // 扫描期间库变了多少处（0 = 期间库是静止的，结果可直接当基线）
+      drift,
+      churn: drift.total,
+      // 期间库在动 ⇒ 结果只是那一刻的快照，不是稳定结论
+      concurrent: drift.total > 0,
+      note: drift.total > 0
+        ? `扫描期间库发生变化（新增 ${drift.added} · 删除 ${drift.removed} · 改内容 ${drift.modified}），结果是那一刻的快照`
+        : '扫描期间库无变化，结果可直接当基线',
+    },
     totals: {
       entries: files.length,
       skippedLarge,
@@ -1332,7 +1478,12 @@ async function inspectLibrary(kbRoot) {
     }
     // 非缺陷能收敛 → 自动评论（陈旧）。当前仅「陈旧」干净可用：
     // 「孤立」在无 wikilink 生态的库上恒真、「标题不一致」在结构化文件名的库上过噪，暂不自动评论。
-    const st = await stat(fp)
+    let st
+    try {
+      st = await stat(fp)
+    } catch {
+      continue // 文件在扫描期间被删 ⇒ 跳过，不让整个巡检崩掉
+    }
     const staleMonths = monthsSince(st.mtime)
     if (staleMonths >= STALE_MONTHS && autoCommented < AUTO_COMMENT_CAP) {
       const key = fp + '\u0000stale'
@@ -1399,7 +1550,7 @@ export { Config }
 export const inject = ['tools', 'webServer']
 
 // 导出扫描内核（供工具链/测试直接对任意库源跑同一套态势计算，不依赖运行时根目录）。
-export { scanPosture, loadBaseline, getPosture }
+export { scanPosture, loadBaseline, getPosture, getGraph }
 
 export function apply(ctx, config = {}) {
   const defaultRoot = typeof config.kbRoot === 'string' ? config.kbRoot : ''
@@ -1661,6 +1812,71 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  /* 知识图谱：给 agent 与 UI 共用。图谱是这个库真正的「关系视图」——
+   * 态势视图告诉你「哪里有缺陷」，图谱告诉你「谁和谁有关系、谁是枢纽、谁是孤岛」。 */
+  const kbGraph = {
+    name: 'kb_graph',
+    description: 'Build the knowledge graph of the knowledge base: nodes are entries, edges are real links (both Obsidian [[wikilinks]] and Markdown relative paths are collected), plus hub entries, orphan entries, connected clusters and dangling links. Use it to understand how the library is structured and which notes are isolated.',
+    parameters: {
+      type: 'object',
+      properties: {
+        domain: { type: 'string', description: 'Limit to one top-level domain (folder name). Empty = whole library.' },
+        maxNodes: { type: 'integer', description: 'Max nodes to lay out (default 1200, max 4000).' },
+        scope: { type: 'string', description: "Which parts of the library to graph: 'knowledge' (default: live + in-flight, excludes generated outputs and archives), 'active' (live only), or 'all' (everything, including generated text with anchor markers)." },
+        hidden: { type: 'string', description: "Whether to include dot-prefixed folders (e.g. .scratch, .rsi). 'exclude' (default) matches Obsidian, which does not index hidden folders. 'include' widens the graph to them." },
+        detail: { type: 'boolean', description: 'Include the full node list and edge list (large). Default false = summary only.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          root: { type: 'string' },
+          stats: { type: 'object', additionalProperties: true },
+          hubs: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          clusters: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          orphans: { type: 'array', items: { type: 'string' } },
+          dangling: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          nodes: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          edges: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        },
+        required: ['root', 'stats'],
+      },
+      render: (_a, value) => [{ type: 'text', text: [
+        `# 知识图谱 · ${value.root}`,
+        `节点 ${value.stats.nodes} ｜ 边 ${value.stats.edges} ｜ 连通分量 ${value.stats.clusters}`,
+        `链接语法：wikilink ${value.stats.byKind?.wikilink ?? 0} ｜ markdown ${value.stats.byKind?.markdown ?? 0} ｜ 双写 ${value.stats.byKind?.dual ?? 0}`,
+        `覆盖率：wikilink ${value.stats.wikilinkCoverage?.withLinks ?? 0}/${value.stats.wikilinkCoverage?.total ?? 0} ｜ markdown ${value.stats.markdownCoverage?.withLinks ?? 0}/${value.stats.markdownCoverage?.total ?? 0}`,
+        `孤立点 ${value.stats.orphans} ｜ 悬挂链接 ${value.stats.dangling} ｜ 跨域连通节点 ${value.stats.crossDomainNodes}`,
+        `枢纽：${(value.hubs || []).slice(0, 8).map(h => h.id + '(' + h.degree + ')').join(' ') || '—'}`,
+      ].join('\n') }],
+    },
+    async execute(args) {
+      const g = await getGraph(currentRoot, loadBaseline(), {
+        domain: args.domain || '',
+        maxNodes: args.maxNodes || 0,
+        scope: args.scope || 'knowledge',
+        hidden: args.hidden || 'exclude',
+      })
+      const out = {
+        root: g.root,
+        stats: g.graph.stats,
+        hubs: g.graph.hubs,
+        clusters: g.graph.clusters.slice(0, 30).map(c => ({ id: c.id, size: c.size, domains: c.domains })),
+        orphans: g.graph.orphans.slice(0, 200),
+        dangling: g.graph.dangling.slice(0, 200),
+        nodes: [],
+        edges: [],
+      }
+      if (args.detail === true) {
+        out.nodes = g.graph.nodes
+        out.edges = g.graph.edges
+      }
+      return out
+    },
+  }
+
   /* ------------------------------------------------------------------
    * Web 路由：挂到宿主的**本地 web server** 层（ctx.webServer）。
    *
@@ -1805,6 +2021,33 @@ export function apply(ctx, config = {}) {
         }
         return sendJson(res, 200, { markings: cfg.markings || [] })
       }
+      case 'graph': {
+        const url2 = new URL(req.url || '/', 'http://localhost')
+        const g = await getGraph(currentRoot, loadBaseline(), {
+          domain: url2.searchParams.get('domain') || '',
+          maxNodes: url2.searchParams.get('maxNodes') || 0,
+          scope: url2.searchParams.get('scope') || 'knowledge',
+          hidden: url2.searchParams.get('hidden') || 'exclude',
+        })
+        const view = url2.searchParams.get('view')
+        if (view === 'canvas') {
+          const canvas = buildCanvas(g.graph, new Map(Object.entries(g.positions)), currentRoot)
+          return sendJson(res, 200, { canvas, root: currentRoot })
+        }
+        return sendJson(res, 200, {
+          root: currentRoot,
+          domain: g.domain,
+          stats: g.graph.stats,
+          nodes: g.graph.nodes,
+          edges: g.graph.edges,
+          orphans: g.graph.orphans,
+          hubs: g.graph.hubs,
+          clusters: g.graph.clusters,
+          dangling: g.graph.dangling,
+          positions: g.positions,
+          layoutCoverage: g.layoutCoverage,
+        })
+      }
       case 'inspect': {
         if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
         return sendJson(res, 200, await inspectLibrary(currentRoot))
@@ -1864,6 +2107,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const dispose = [
       ctx.tools.register(kbListDomains),
+      ctx.tools.register(kbGraph),
       ctx.tools.register(kbListEntries),
       ctx.tools.register(kbGetEntry),
       ctx.tools.register(kbListAnnotations),

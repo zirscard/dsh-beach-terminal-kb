@@ -130,6 +130,43 @@
 - `kb_posture` —— 缺陷态势总览（含探针覆盖与象限计数）
 - `kb_list_defects` —— 按象限/域/族/区域列出带证据的缺陷
 
+## 知识图谱（Obsidian 口径）
+
+「图谱」视图把库画成关系图：节点是条目，边是**真实存在**的链接。
+
+口径与 Obsidian 对齐（用 `obsidian vault=<name> unresolved verbose` 交叉核对过）：
+
+- **两种链接语法都收**：Obsidian `[[wikilink]]` 与 Markdown 相对路径 `[x](../a/b.md)`。
+  只认 wikilink 会漏掉本库绝大多数关系（实测：本库 wikilink 只出现在 30 个文件，
+  Markdown 相对路径出现在 612 个文件）。
+- **只索引 Markdown 笔记**：`.txt` / `.json` / `.xlsx` 等不是笔记，不进图谱
+  （Obsidian 也不索引它们；把它们算进来会产生 22000+ 条假悬挂）。
+- **不索引点开头的目录**：`.scratch` / `.rsi` 等在 Obsidian 里不存在，
+  指向它们的链接在 Obsidian 里也是未解析 ⇒ 默认排除，可用 `hidden=include` 打开。
+- **解析顺序与 Obsidian 一致**：含 `/` 的路径 → 先按文件所在目录、再按库根；
+  `/x.md` 是库根绝对路径；不含 `/` 的裸文件名 → 先按同目录、再做**全库同名查找**
+  （Obsidian 的 shortest-path 行为）。
+- **指向非笔记文件且文件确实存在** ⇒ 算「外部文件链接」，不算断链，也不进图谱（单独计数）。
+- **frontmatter 只作属性**（title / tags / project_id / doc_class…），**不建边** ——
+  否则会造出并不存在的连接。
+- 伪链接要排除：`[[段落 204]]`（M3 锚点标记）、`[[wikilink]]` 这类当术语讲的字面量。
+
+统计一律带分母（如「markdown 覆盖率 418/9924」）。
+
+图谱用服务端算的力导向布局（空间网格加速斥力，近似 O(n·k)），
+客户端只渲染坐标 ⇒ 上万节点也不卡。
+
+## 快照语义（并发写下的诚实性）
+
+工作区有常驻巡检任务在写 ⇒ 深扫结果可能建立在「半个旧版本半个新版本」的库上。
+
+- 扫描**不会因为并发写而崩**：文件在 `readdir` 与 `stat` 之间被删会抛 ENOENT，
+  扫描已兜住（`scanErrors.vanished` 计数）。
+- 每次扫描**自报快照区间与漂移**：`snapshot.startedAt/finishedAt/durationMs`、
+  `snapshot.drift = {added, removed, modified}`（扫描前后逐条比对指纹，不是数 IO 错误）、
+  `snapshot.concurrent`（期间库在动 ⇒ 结果只是那一刻的快照）。
+- 面板上直接显示这条状态：**库静止** ⇒ 「可当基线」；**库在动** ⇒ 「只是那一刻的快照」。
+
 ## 路由挂载（易踩的坑）
 
 插件的 Web 路由挂在**宿主的本地 web server** 上（`ctx.webServer.register({ kind: 'prefix', path, handler })`），

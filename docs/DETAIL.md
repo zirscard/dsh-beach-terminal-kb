@@ -48,6 +48,23 @@
 
 探针视野与既有登记来自 `.kb-baseline.json`（`probe.scope` / `probe.reports` / `probe.markingSources` / `markings`）。没有基线文件时只报事实，不下「探针没深入」的结论。
 
+## 图谱层
+
+图谱是独立的一层（`graph.js`），产出 nodes / edges / orphans / hubs / clusters / dangling，
+UI 与 agent 工具（`kb_graph`）共用同一份数据。
+
+与 Obsidian 口径对齐的规则（用 `obsidian vault=<name> unresolved verbose` 逐条核对）：
+只索引 `.md` 笔记、不索引点开头目录、两种链接语法都收、裸文件名走全库同名查找、
+指向存在的非笔记文件不算断链、frontmatter 只作属性不建边、伪链接（`[[段落 N]]` 等）排除。
+
+布局用 Fruchterman–Reingold 简化版 + 空间网格加速斥力；布局在服务端算，客户端只渲染。
+
+## 快照层
+
+深扫结果必须能回答「这是什么时候的库」。`snapshot` 字段给出扫描起止、耗时、
+以及**扫描期间库变了多少**（逐条比对文件指纹的 added/removed/modified，不是数 IO 错误）。
+`concurrent=true` ⇒ 结果只是那一刻的快照，不应当作基线用。
+
 ## 路由层
 
 Web 路由挂在宿主的**本地 web server**：`ctx.webServer.register({ kind: 'prefix', path: '/api/beach-terminal-kb/', handler(req, res) })`，
