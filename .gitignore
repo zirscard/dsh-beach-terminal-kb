@@ -6,3 +6,6 @@ node_modules/
 .kb-annotations.json
 .kb-baseline.json
 .kb-prefs.json
+.kb-memory.json
+.kb-dreams/
+.kb-memory-backup/

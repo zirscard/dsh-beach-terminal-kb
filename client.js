@@ -55,6 +55,14 @@ window.__ModuleLoader__.load({
       prefs: '/api/beach-terminal-kb/prefs',
       annotations: '/api/beach-terminal-kb/annotations',
       graph: '/api/beach-terminal-kb/graph',
+      memory: '/api/beach-terminal-kb/memory',
+      memoryInjected: '/api/beach-terminal-kb/memory-injected',
+      memoryWrite: '/api/beach-terminal-kb/memory-write',
+      memoryDelete: '/api/beach-terminal-kb/memory-delete',
+      dream: '/api/beach-terminal-kb/dream',
+      dreamJobs: '/api/beach-terminal-kb/dream-jobs',
+      dreamAccept: '/api/beach-terminal-kb/dream-accept',
+      dreamDiscard: '/api/beach-terminal-kb/dream-discard',
     };
 
     // 原生目录选择器（apply 时从 uiWorkspace 取，不可用则退化为手动输入路径）
@@ -149,6 +157,28 @@ window.__ModuleLoader__.load({
       markQuote: '引文',
       markQuotePlaceholder: '写下要标注的原文片段…',
       markSaveFailed: '保存失败：引文与评论不能为空',
+      memory: '记忆',
+      memoryRun: '跑 dream',
+      memoryRunning: 'dream 中…',
+      memoryFailed: 'dream 失败',
+      memoryNotes: '笔记',
+      memoryInjected: '注入层',
+      memoryInjectTruncated: '已截断（超 200 行 / 25KB）',
+      memoryEmpty: '暂无记忆笔记',
+      memoryTitle: '标题',
+      memoryText: '正文',
+      memorySource: '来源',
+      memoryImportance: '重要性',
+      memoryType: '类型',
+      memorySave: '写笔记',
+      memoryNoSource: '来源（source）不能为空',
+      memoryAccept: '采纳',
+      memoryDiscard: '丢弃',
+      memoryAcceptAll: '全部采纳',
+      memoryDreamEmpty: '跑一次 dream，让离线整合发现重复、过期、立场反转的记忆',
+      memoryEvidence: '证据',
+      memoryStats: '活跃 {a} ｜ 已取代 {s} ｜ 注入 {i}/{n}',
+      memoryDreamStats: '合并 {m} ｜ 替换 {r} ｜ 修正 {c} ｜ 洞察 {g} ｜ 转录 {t}',
     };
     const en = {
       panel: 'Knowledge base',
@@ -239,6 +269,28 @@ window.__ModuleLoader__.load({
       markQuote: 'Quote',
       markQuotePlaceholder: 'Type the passage to annotate…',
       markSaveFailed: 'Save failed: quote and comment are required',
+      memory: 'Memory',
+      memoryRun: 'Dream',
+      memoryRunning: 'Dreaming…',
+      memoryFailed: 'Dream failed',
+      memoryNotes: 'Notes',
+      memoryInjected: 'Injected',
+      memoryInjectTruncated: 'Truncated (over 200 lines / 25KB)',
+      memoryEmpty: 'No memory notes yet',
+      memoryTitle: 'Title',
+      memoryText: 'Text',
+      memorySource: 'Source',
+      memoryImportance: 'Importance',
+      memoryType: 'Type',
+      memorySave: 'Write note',
+      memoryNoSource: 'Source is required',
+      memoryAccept: 'Accept',
+      memoryDiscard: 'Discard',
+      memoryAcceptAll: 'Accept all',
+      memoryDreamEmpty: 'Run a dream to consolidate duplicates, stale and reversed notes',
+      memoryEvidence: 'Evidence',
+      memoryStats: 'active {a} ｜ superseded {s} ｜ injected {i}/{n}',
+      memoryDreamStats: 'merge {m} ｜ replace {r} ｜ correct {c} ｜ insight {g} ｜ transcripts {t}',
     };
 
     // ------------------------------------------------------------------
@@ -506,6 +558,47 @@ window.__ModuleLoader__.load({
 .btkb-graph-list button:hover { color: var(--ds-signal); text-decoration: underline; }
 .btkb-graph-badge { color: var(--ds-muted); font-size: 10px; }
 .btkb-graph-dang { color: #d29922; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btkb-memory { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.btkb-mem-stats { flex: none; display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--ds-border); font-family: var(--ds-font-mono); font-size: 11px; color: var(--ds-text); }
+.btkb-mem-muted { color: var(--ds-muted); }
+.btkb-mem-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 0; overflow: hidden; }
+.btkb-mem-left { min-height: 0; overflow-y: auto; padding: 12px 14px 24px; border-right: 1px solid var(--ds-border); }
+.btkb-mem-right { min-height: 0; overflow-y: auto; padding: 12px 14px 24px; display: flex; flex-direction: column; gap: 14px; }
+.btkb-mem-sec { display: flex; flex-direction: column; gap: 8px; }
+.btkb-mem-sec-title { display: flex; align-items: center; gap: 10px; font-family: var(--ds-font-title); text-transform: uppercase; letter-spacing: 0.1em; font-size: 11px; color: var(--ds-muted); }
+.btkb-mem-list { display: flex; flex-direction: column; gap: 6px; }
+.btkb-mem-empty { padding: 14px 0; font-size: 12px; color: var(--ds-muted); }
+.btkb-mem-note { border: 1px solid var(--ds-border); border-radius: 3px; background: var(--ds-surface); padding: 8px 10px; }
+.btkb-mem-note.is-muted { opacity: 0.55; }
+.btkb-mem-note-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.btkb-mem-type { font-family: var(--ds-font-mono); font-size: 9px; padding: 0 4px; border-radius: 2px; color: #58a6ff; border: 1px solid rgba(88, 166, 255, 0.5); }
+.btkb-mem-status { font-family: var(--ds-font-mono); font-size: 9px; padding: 0 4px; border-radius: 2px; color: var(--ds-muted); border: 1px solid var(--ds-border); }
+.btkb-mem-status.is-active { color: #3fb950; border-color: rgba(63, 185, 80, 0.5); }
+.btkb-mem-imp { margin-left: auto; font-family: var(--ds-font-mono); font-size: 10px; color: #ffd23f; }
+.btkb-mem-note-title { font-family: var(--ds-font-title); text-transform: uppercase; letter-spacing: 0.04em; font-size: 13px; color: var(--ds-text); }
+.btkb-mem-note-text { font-size: 12px; color: var(--ds-text); line-height: 1.5; margin: 2px 0 4px; word-break: break-word; }
+.btkb-mem-note-meta { display: flex; justify-content: space-between; gap: 10px; font-family: var(--ds-font-mono); font-size: 10px; color: var(--ds-muted); overflow: hidden; }
+.btkb-mem-time { flex: none; }
+.btkb-mem-form { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--ds-border); }
+.btkb-mem-form-row { display: flex; gap: 6px; }
+.btkb-mem-select { flex: 1; padding: 6px 8px; border: 1px solid var(--ds-border); border-radius: 3px; background: var(--ds-bg); color: var(--ds-text); font-family: var(--ds-font-mono); font-size: 11px; outline: none; }
+.btkb-mem-select:focus { border-color: var(--ds-signal); }
+.btkb-mem-input { width: 100%; padding: 6px 8px; border: 1px solid var(--ds-border); border-radius: 3px; background: var(--ds-bg); color: var(--ds-text); font-size: 12px; outline: none; box-sizing: border-box; }
+.btkb-mem-input:focus { border-color: var(--ds-signal); }
+.btkb-mem-textarea { width: 100%; min-height: 52px; padding: 6px 8px; border: 1px solid var(--ds-border); border-radius: 3px; background: var(--ds-bg); color: var(--ds-text); font-size: 12px; resize: vertical; outline: none; box-sizing: border-box; }
+.btkb-mem-textarea:focus { border-color: var(--ds-signal); }
+.btkb-mem-form-actions { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.btkb-mem-injected { margin: 0; padding: 10px 12px; border: 1px solid var(--ds-border); border-radius: 3px; background: var(--ds-surface); color: var(--ds-text); font-family: var(--ds-font-mono); font-size: 11px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow-y: auto; }
+.btkb-mem-dreamstats { font-family: var(--ds-font-mono); font-size: 11px; color: var(--ds-signal); }
+.btkb-mem-ops { display: flex; flex-direction: column; gap: 6px; }
+.btkb-mem-op { border: 1px solid var(--ds-border); border-radius: 3px; background: var(--ds-bg); padding: 8px 10px; }
+.btkb-mem-op-head { display: flex; align-items: center; gap: 8px; margin-bottom: 3px; }
+.btkb-mem-op-type { font-family: var(--ds-font-mono); font-size: 10px; color: var(--ds-signal); text-transform: uppercase; letter-spacing: 0.06em; }
+.btkb-mem-op-conf { font-family: var(--ds-font-mono); font-size: 10px; color: var(--ds-muted); }
+.btkb-mem-op-reason { font-size: 12px; color: var(--ds-text); line-height: 1.5; }
+.btkb-mem-op-ev { font-family: var(--ds-font-mono); font-size: 10px; color: #d29922; margin-top: 3px; }
+.btkb-mem-op-actions { display: flex; justify-content: flex-end; margin-top: 6px; }
+.btkb-mem-ops-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
 `;
 
     function highlightText(text, query) {
@@ -957,6 +1050,180 @@ window.__ModuleLoader__.load({
       ]);
     }
 
+    const NOTE_TYPE_LABEL = { user: '用户偏好', feedback: '纠正', project: '项目事实', reference: '参考' };
+    const NOTE_STATUS_LABEL = { active: '活跃', superseded: '已取代', stale: '过时' };
+    const NOTE_TYPE_OPTIONS = [
+      { value: 'project', label: '项目事实' },
+      { value: 'user', label: '用户偏好' },
+      { value: 'feedback', label: '纠正' },
+      { value: 'reference', label: '参考' },
+    ];
+
+    /**
+     * 记忆视图（展示看板）：Claude 四层记忆的「注入层 + 笔记层 + dreaming」。
+     *
+     * 自包含：自己拉数据、自己写笔记、自己跑 dream 并采纳/丢弃。
+     * 视觉沿用 DS2 体系（琥珀信号、DIN 标题、等宽数字）。
+     */
+    function MemoryView({ t }) {
+      const [notes, setNotes] = useState(null);
+      const [injected, setInjected] = useState(null);
+      const [dreamJob, setDreamJob] = useState(null);
+      const [dreamBusy, setDreamBusy] = useState(false);
+      const [dreamMsg, setDreamMsg] = useState('');
+      const [form, setForm] = useState({ type: 'project', title: '', text: '', source: '', importance: 5 });
+      const [formMsg, setFormMsg] = useState('');
+
+      const loadMemory = useCallback(() => {
+        fetch(API.memory).then(r => r.json()).then(d => setNotes(Array.isArray(d.notes) ? d.notes : [])).catch(() => setNotes([]));
+        fetch(API.memoryInjected).then(r => r.json()).then(d => setInjected(d)).catch(() => setInjected(null));
+        fetch(API.dreamJobs).then(r => r.json()).then(d => {
+          const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+          setDreamJob(jobs[0] || null);
+        }).catch(() => {});
+      }, []);
+
+      useEffect(() => { loadMemory(); }, [loadMemory]);
+
+      const runDream = useCallback(() => {
+        setDreamBusy(true);
+        setDreamMsg(t('memoryRunning'));
+        fetch(API.dream, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}) })
+          .then(r => r.json()).then(res => {
+            setDreamBusy(false);
+            setDreamMsg('');
+            if (res.error) { setDreamMsg(res.error); return; }
+            loadMemory();
+          })
+          .catch(() => { setDreamBusy(false); setDreamMsg(t('memoryFailed')); });
+      }, [loadMemory, t]);
+
+      const acceptOps = useCallback((jobId, opIds) => {
+        fetch(API.dreamAccept, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jobId, opIds }) })
+          .then(r => r.json()).then(() => loadMemory()).catch(() => {});
+      }, [loadMemory]);
+
+      const discardJob = useCallback((jobId) => {
+        fetch(API.dreamDiscard, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jobId }) })
+          .then(r => r.json()).then(() => loadMemory()).catch(() => {});
+      }, [loadMemory]);
+
+      const submitNote = useCallback(() => {
+        const title = (form.title || '').trim();
+        const text = (form.text || '').trim();
+        const source = (form.source || '').trim();
+        if (!title || !text || !source) { setFormMsg(t('memoryNoSource')); return; }
+        setFormMsg('');
+        fetch(API.memoryWrite, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ type: form.type, title, text, source, sourceKind: 'agent_inference', importance: Number(form.importance) || 5 }),
+        })
+          .then(r => r.json()).then(res => {
+            if (res.error) { setFormMsg(res.error); return; }
+            setForm({ type: 'project', title: '', text: '', source: '', importance: 5 });
+            loadMemory();
+          })
+          .catch(() => setFormMsg(t('memoryFailed')));
+      }, [form, loadMemory, t]);
+
+      const active = (notes || []).filter(n => n.status === 'active');
+      const superseded = (notes || []).filter(n => n.status !== 'active');
+      const inj = injected || { text: '', total: 0, lines: 0, truncated: false };
+      const stats = dreamJob && dreamJob.stats ? dreamJob.stats : null;
+      const fmt = (s, vars) => String(s).replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined ? vars[k] : ''));
+      const appliedSet = new Set((dreamJob && dreamJob.applied) || []);
+      const pendingOps = ((dreamJob && dreamJob.operations) || []).filter(op => !appliedSet.has(op.id));
+
+      const noteRow = (n) => h('div', { className: 'btkb-mem-note' + (n.status !== 'active' ? ' is-muted' : ''), key: n.id }, [
+        h('div', { className: 'btkb-mem-note-head' }, [
+          h('span', { className: 'btkb-mem-type' }, NOTE_TYPE_LABEL[n.type] || n.type),
+          h('span', { className: 'btkb-mem-status' + (n.status === 'active' ? ' is-active' : '') }, NOTE_STATUS_LABEL[n.status] || n.status),
+          h('span', { className: 'btkb-mem-imp' }, '★' + (n.importance || 5)),
+        ]),
+        h('div', { className: 'btkb-mem-note-title' }, n.title),
+        h('div', { className: 'btkb-mem-note-text' }, n.text),
+        h('div', { className: 'btkb-mem-note-meta' }, [
+          h('span', null, (n.source || '') .slice(0, 60)),
+          h('span', { className: 'btkb-mem-time' }, (n.modified || '').slice(0, 10)),
+        ]),
+      ]);
+
+      return h('div', { className: 'btkb-memory' }, [
+        // 统计条
+        h('div', { className: 'btkb-mem-stats' }, [
+          h('span', null, t('memory') + ' · ' + fmt(t('memoryStats'), { a: active.length, s: superseded.length, i: inj.lines, n: inj.total })),
+          h('span', { className: 'btkb-mem-muted' }, inj.truncated ? t('memoryInjectTruncated') : ''),
+        ]),
+        h('div', { className: 'btkb-mem-body' }, [
+          // 左：笔记 + 写表单
+          h('div', { className: 'btkb-mem-left' }, [
+            h('div', { className: 'btkb-mem-sec-title' }, t('memoryNotes') + ' (' + (notes || []).length + ')'),
+            h('div', { className: 'btkb-mem-list' }, (notes || []).length
+              ? (notes || []).slice(0, 60).map(noteRow)
+              : h('div', { className: 'btkb-mem-empty' }, t('memoryEmpty'))),
+            h('div', { className: 'btkb-mem-form' }, [
+              h('div', { className: 'btkb-mem-sec-title' }, t('memorySave')),
+              h('div', { className: 'btkb-mem-form-row' }, [
+                h('select', {
+                  className: 'btkb-mem-select', value: form.type,
+                  onChange: (e) => setForm({ ...form, type: e.target.value }),
+                }, NOTE_TYPE_OPTIONS.map(o => h('option', { value: o.value, key: o.value }, o.label))),
+                h('select', {
+                  className: 'btkb-mem-select', value: String(form.importance),
+                  onChange: (e) => setForm({ ...form, importance: Number(e.target.value) }),
+                }, [3, 5, 7, 8, 9, 10].map(v => h('option', { value: String(v), key: v }, t('memoryImportance') + ' ' + v))),
+              ]),
+              h('input', { className: 'btkb-mem-input', placeholder: t('memoryTitle'), value: form.title, onChange: (e) => setForm({ ...form, title: e.target.value }) }),
+              h('textarea', { className: 'btkb-mem-textarea', placeholder: t('memoryText'), value: form.text, onChange: (e) => setForm({ ...form, text: e.target.value }) }),
+              h('input', { className: 'btkb-mem-input', placeholder: t('memorySource'), value: form.source, onChange: (e) => setForm({ ...form, source: e.target.value }) }),
+              h('div', { className: 'btkb-mem-form-actions' }, [
+                formMsg ? h('span', { className: 'btkb-mark-error' }, formMsg) : null,
+                h('button', { type: 'button', className: 'btkb-comment-btn is-primary', onClick: submitNote }, t('memorySave')),
+              ]),
+            ]),
+          ]),
+          // 右：注入层 + dream
+          h('div', { className: 'btkb-mem-right' }, [
+            h('div', { className: 'btkb-mem-sec' }, [
+              h('div', { className: 'btkb-mem-sec-title' }, t('memoryInjected') + ' (' + inj.lines + '/' + inj.total + ')'),
+              h('pre', { className: 'btkb-mem-injected' }, inj.text || t('memoryEmpty')),
+            ]),
+            h('div', { className: 'btkb-mem-sec' }, [
+              h('div', { className: 'btkb-mem-sec-title' }, [
+                h('span', null, t('memoryRun')),
+                h('button', { type: 'button', className: 'btkb-toggle' + (dreamBusy ? ' is-on' : ''), onClick: runDream, disabled: dreamBusy }, dreamBusy ? t('memoryRunning') : t('memoryRun')),
+              ]),
+              stats ? h('div', { className: 'btkb-mem-dreamstats' }, fmt(t('memoryDreamStats'), { m: stats.merged, r: stats.replaced, c: stats.corrected, g: stats.insights, t: stats.transcripts })) : null,
+              dreamMsg ? h('div', { className: 'btkb-mark-error' }, dreamMsg) : null,
+              dreamJob && dreamJob.operations && dreamJob.operations.length
+                ? (pendingOps.length
+                  ? [
+                    h('div', { className: 'btkb-mem-ops' }, pendingOps.map(op => h('div', { className: 'btkb-mem-op', key: op.id }, [
+                      h('div', { className: 'btkb-mem-op-head' }, [
+                        h('span', { className: 'btkb-mem-op-type' }, op.type),
+                        h('span', { className: 'btkb-mem-op-conf' }, (op.confidence !== undefined ? '· ' + op.confidence : '')),
+                      ]),
+                      h('div', { className: 'btkb-mem-op-reason' }, op.reason),
+                      op.evidence && op.evidence.length ? h('div', { className: 'btkb-mem-op-ev' }, t('memoryEvidence') + ': ' + op.evidence[0].sessionId + ':' + op.evidence[0].line) : null,
+                      h('div', { className: 'btkb-mem-op-actions' }, [
+                        (op.type === 'merge' || op.type === 'replace' || op.type === 'correct')
+                          ? h('button', { type: 'button', className: 'btkb-comment-btn is-primary', onClick: () => acceptOps(dreamJob.id, [op.id]) }, t('memoryAccept'))
+                          : null,
+                      ]),
+                    ]))),
+                    h('div', { className: 'btkb-mem-ops-actions' }, [
+                      h('button', { type: 'button', className: 'btkb-comment-btn is-primary', onClick: () => acceptOps(dreamJob.id, null) }, t('memoryAcceptAll')),
+                      h('button', { type: 'button', className: 'btkb-comment-btn', onClick: () => discardJob(dreamJob.id) }, t('memoryDiscard')),
+                    ]),
+                  ]
+                  : h('div', { className: 'btkb-mem-empty' }, t('memoryDreamEmpty')))
+                : h('div', { className: 'btkb-mem-empty' }, t('memoryDreamEmpty')),
+            ]),
+          ]),
+        ]),
+      ]);
+    }
+
     function PostureView({ data, filters, setFilters, selectedId, onSelect, t }) {
       const totals = data.totals || {};
       const quadrants = data.quadrants || {};
@@ -1346,6 +1613,7 @@ window.__ModuleLoader__.load({
       const [postureBusy, setPostureBusy] = useState(false);
       const [postureMode, setPostureMode] = useState(false);
       const [graphMode, setGraphMode] = useState(false);
+      const [memoryMode, setMemoryMode] = useState(false);
       const [graph, setGraph] = useState(null);
       const [graphBusy, setGraphBusy] = useState(false);
       const [graphMsg, setGraphMsg] = useState('');
@@ -1369,6 +1637,8 @@ window.__ModuleLoader__.load({
           setChangedEntries(null);
           setPostureMode(false);
           setPostureMsg('');
+          setGraphMode(false);
+          setMemoryMode(false);
           setSelectedEntryId(null);
           setEntryDetail(null);
           setAnnotations([]);
@@ -1514,6 +1784,17 @@ window.__ModuleLoader__.load({
           .catch(() => { setGraphBusy(false); setGraphMsg(t('graphFailed')) });
       }, [graphMode, graph, t]);
 
+      // 记忆（Claude 四层记忆 + dreaming 看板）
+      const toggleMemory = useCallback(() => {
+        if (memoryMode) { setMemoryMode(false); return; }
+        setMemoryMode(true);
+        setPostureMode(false);
+        setGraphMode(false);
+        setChangedOnly(false);
+        setQuery('');
+        setSearchResults(null);
+      }, [memoryMode]);
+
       // 文本选中捕获
       // 宿主（DSH）默认对多数区域 user-select:none，且面板可能渲染在 shadow root 里 ⇒
       // ① 显式允许正文可选（CSS）；② 从事件所在文档/根节点取选区，而不是只认 window；
@@ -1601,7 +1882,9 @@ window.__ModuleLoader__.load({
       const treeState = { childrenByPath, expanded, toggleFolder, selectFile, selectedEntryId };
 
       let centerContent;
-      if (graphMode) {
+      if (memoryMode) {
+        centerContent = h(MemoryView, { t });
+      } else if (graphMode) {
         centerContent = graphBusy
           ? h('div', { className: 'btkb-treeloading' }, graphMsg || t('graphLoading'))
           : graph
@@ -1642,6 +1925,7 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'btkb-toggle' + (changedOnly ? ' is-on' : ''), onClick: toggleChanged }, t('changedOnly')),
               h('button', { type: 'button', className: 'btkb-toggle' + (postureMode ? ' is-on' : ''), onClick: togglePosture, disabled: postureBusy }, postureBusy ? t('postureScan') : t('posture')),
               h('button', { type: 'button', className: 'btkb-toggle' + (graphMode ? ' is-on' : ''), onClick: toggleGraph, disabled: graphBusy }, graphBusy ? t('graphLoading') : t('graph')),
+              h('button', { type: 'button', className: 'btkb-toggle' + (memoryMode ? ' is-on' : ''), onClick: toggleMemory }, t('memory')),
             ]),
             h('div', { className: 'btkb-center-scroll' }, centerContent),
           ]),
@@ -1678,7 +1962,7 @@ window.__ModuleLoader__.load({
     // 测试缝：把关键组件挂到 window.__BTKB_TEST__，供离线渲染冒烟测试使用。
     if (typeof window !== 'undefined') {
       window.__BTKB_TEST__ = Object.assign(window.__BTKB_TEST__ || {}, {
-        components: { PostureView, BeachTerminal, DetailPanel },
+        components: { PostureView, MemoryView, BeachTerminal, DetailPanel },
       });
     }
 

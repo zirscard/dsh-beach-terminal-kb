@@ -16,7 +16,11 @@
 import { readFile, readdir, stat, open } from 'node:fs/promises'
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs'
 import { buildGraph, layoutGraph, buildCanvas } from './graph.js'
-import { join, relative, basename, sep, dirname, extname } from 'node:path'
+import {
+  listNotes, getNote, writeNote, forgetNote, buildInjected,
+  dream, saveDreamJob, listDreamJobs, getDreamJob, acceptDream, discardDream,
+} from './memory.js'
+import { join, relative, basename, sep, dirname, extname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -52,11 +56,19 @@ try {
 } catch {
   PLUGIN_DIR = process.cwd()
 }
-const STATE_FILE = join(PLUGIN_DIR, '.kb-source.json')
-const ANNOTATIONS_FILE = join(PLUGIN_DIR, '.kb-annotations.json')
-const BASELINE_FILE = join(PLUGIN_DIR, '.kb-baseline.json')
+/**
+ * 状态文件目录覆盖（测试用）。
+ *
+ * 为什么需要：状态文件（换源/标注/偏好）默认写在**插件目录**里，
+ * 而测试也会 import 这个模块 —— 一次「POST 换源」的测试就会把用户的真实库源覆盖掉。
+ * 设 BTBK_STATE_DIR 就能把状态文件全部挪到别处，测试与真实配置互不干扰。
+ */
+const STATE_DIR = process.env.BTBK_STATE_DIR ? resolve(process.env.BTBK_STATE_DIR) : PLUGIN_DIR
+const STATE_FILE = join(STATE_DIR, '.kb-source.json')
+const ANNOTATIONS_FILE = join(STATE_DIR, '.kb-annotations.json')
+const BASELINE_FILE = join(STATE_DIR, '.kb-baseline.json')
 /** 界面偏好（如详情面板宽度）：存在插件目录里 ⇒ 不受浏览器 origin/端口变化影响。 */
-const PREFS_FILE = join(PLUGIN_DIR, '.kb-prefs.json')
+const PREFS_FILE = join(STATE_DIR, '.kb-prefs.json')
 
 /** 深度扫描上限：超过此大小的文件只登记不读（沉默即无知，必须报 skipped）。 */
 const DEEP_READ_MAX = 2 * 1024 * 1024
@@ -1715,7 +1727,8 @@ export function apply(ctx, config = {}) {
         properties: {
           total: { type: 'integer' },
           returned: { type: 'integer' },
-          quadrants: { type: 'object', additionalProperties: { type: 'integer' } },
+          // DSH 的 schema 子集只接受 additionalProperties: 布尔（带类型的 map 会被拒）⇒ 类型信息放 description
+          quadrants: { type: 'object', additionalProperties: true, description: '象限 → 条数（整数）。键：probe-blind / probe-missed / probe-known / no-baseline' },
           defects: {
             type: 'array',
             items: {
@@ -1780,10 +1793,10 @@ export function apply(ctx, config = {}) {
           scannedAt: { type: 'string' },
           totals: { type: 'object', additionalProperties: true },
           probe: { type: 'object', additionalProperties: true },
-          quadrants: { type: 'object', additionalProperties: { type: 'integer' } },
-          families: { type: 'object', additionalProperties: { type: 'integer' } },
-          zones: { type: 'object', additionalProperties: { type: 'integer' } },
-          suppressed: { type: 'object', additionalProperties: { type: 'integer' } },
+          quadrants: { type: 'object', additionalProperties: true, description: '象限 → 条数（整数）。键：probe-blind / probe-missed / probe-known / no-baseline' },
+          families: { type: 'object', additionalProperties: true, description: '缺陷族 → 条数（整数）。' },
+          zones: { type: 'object', additionalProperties: true, description: '区域 → 条数（整数）。' },
+          suppressed: { type: 'object', additionalProperties: true, description: '被抑制的噪声类别 → 条数（整数）。' },
           domains: { type: 'array', items: { type: 'object', additionalProperties: true } },
         },
         required: ['scannedAt', 'totals', 'quadrants', 'families'],
@@ -1874,6 +1887,195 @@ export function apply(ctx, config = {}) {
         out.edges = g.graph.edges
       }
       return out
+    },
+  }
+
+  /* ------------------------------------------------------------------
+   * 记忆工具：Claude 四层记忆（笔记层 + 注入层 + dreaming）。
+   * 笔记写入是「propose」——落盘为 active，但注入层是否收录由 importance 决定；
+   * dreaming 是 dry-run 默认，accept 才应用（应用前自动备份 store）。
+   * ------------------------------------------------------------------ */
+  const noteSchema = {
+    type: 'object', additionalProperties: false,
+    properties: {
+      id: { type: 'string' }, type: { type: 'string' }, title: { type: 'string' },
+      text: { type: 'string' }, source: { type: 'string' }, sourceKind: { type: 'string' },
+      confidence: { type: 'number' }, importance: { type: 'integer' }, status: { type: 'string' },
+      tags: { type: 'array', items: { type: 'string' } },
+      created: { type: 'string' }, modified: { type: 'string' },
+    },
+    required: ['id', 'type', 'title', 'text', 'status'],
+  }
+
+  const kbMemoryList = {
+    name: 'kb_memory_list',
+    description: 'List the agent\'s memory notes for the current knowledge base (Claude-style four-layer memory: notes + injected index + dreaming). Optionally filter by type (user/feedback/project/reference) or status (active/superseded/stale) or a fuzzy query.',
+    parameters: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['user', 'feedback', 'project', 'reference'], description: 'Optional note type filter.' },
+        status: { type: 'string', enum: ['active', 'superseded', 'stale'], description: 'Optional note status filter.' },
+        query: { type: 'string', description: 'Optional search text; case-insensitive substring match on title and text.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { notes: { type: 'array', items: noteSchema } }, required: ['notes'] },
+      render: (_a, value) => [{ type: 'text', text: value.notes.length === 0 ? '(暂无记忆笔记)' : value.notes.map(n => `- [${n.type}·${n.status}] ${n.title} — ${String(n.text).replace(/\s+/g, ' ').trim().slice(0, 60)}`).join('\n') }],
+    },
+    async execute(args) {
+      const notes = listNotes(currentRoot, { type: args.type, status: args.status, query: args.query })
+      return { notes }
+    },
+  }
+
+  const kbMemoryGet = {
+    name: 'kb_memory_get',
+    description: 'Get one memory note in full by id.',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Note id from kb_memory_list.' } },
+      required: ['id'], additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { note: noteSchema }, required: ['note'] },
+      // DSH 要求每个工具的 output 同时给 schema 与 render（缺 render ⇒ 整个插件 fiber failed）
+      render: (_a, value) => [{ type: 'text', text: [
+        `# ${value.note.title}`,
+        `类型 ${value.note.type} ｜ 状态 ${value.note.status} ｜ 来源 ${value.note.source || '—'}`,
+        value.note.text,
+      ].join('\n') }],
+    },
+    async execute(args) {
+      const note = getNote(currentRoot, args.id)
+      if (!note) throw new Error(`memory note "${args.id}" not found`)
+      return { note }
+    },
+  }
+
+  const kbMemoryWrite = {
+    name: 'kb_memory_write',
+    description: 'Write or update a memory note for the current knowledge base. A note without a source is rejected. Writing does NOT auto-inject it into the preloaded index: whether it enters the injected layer depends on importance. Provide id to update an existing note.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Optional: update an existing note by id.' },
+        type: { type: 'string', enum: ['user', 'feedback', 'project', 'reference'], description: 'Note type (Claude Code taxonomy).' },
+        title: { type: 'string', description: 'One-line title.' },
+        text: { type: 'string', description: 'One actionable fact / preference / decision.' },
+        source: { type: 'string', description: 'Where this came from (required).' },
+        sourceKind: { type: 'string', enum: ['user', 'doc', 'tool_output', 'prior_session', 'agent_inference'], description: 'Source kind.' },
+        importance: { type: 'integer', description: '1..10; high-importance notes enter the injected index.' },
+        confidence: { type: 'number', description: '0..1.' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags.' },
+      },
+      required: ['title', 'text', 'source'], additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { note: noteSchema, injected: { type: 'boolean' } }, required: ['note'] },
+      // DSH 要求每个工具的 output 同时给 schema 与 render（缺 render ⇒ 整个插件 fiber failed）
+      render: (_a, value) => [{ type: 'text', text: [
+        `${value.injected ? '已写入并进入注入层' : '已写入'}：${value.note.title}`,
+        `类型 ${value.note.type} ｜ 状态 ${value.note.status} ｜ 来源 ${value.note.source || '—'}`,
+        value.note.text,
+      ].join('\n') }],
+    },
+    async execute(args) {
+      const note = writeNote(currentRoot, args)
+      const injected = buildInjected(listNotes(currentRoot))
+      return { note, injected: injected.included.includes(note.id) }
+    },
+  }
+
+  const kbMemoryInjected = {
+    name: 'kb_memory_injected',
+    description: 'Read the injected memory index (MEMORY.md) for the current knowledge base: the small preloaded block derived from high-importance active notes, capped at 200 lines / 25KB.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string' }, total: { type: 'integer' }, lines: { type: 'integer' }, truncated: { type: 'boolean' } }, required: ['text', 'total', 'lines', 'truncated'] },
+      render: (_a, value) => [{ type: 'text', text: value.text || '(注入层为空)' }],
+    },
+    async execute() {
+      const idx = buildInjected(listNotes(currentRoot))
+      return { text: idx.text, total: idx.total, lines: idx.lines, truncated: idx.truncated }
+    },
+  }
+
+  const kbMemoryDream = {
+    name: 'kb_memory_dream',
+    description: 'Run an offline "dream" (consolidation pass, dry-run) over the current knowledge base memory: merge duplicates, replace stale/reversed values, correct notes against recent DSH session transcripts (with citations), and surface recurring insights. Returns a job of operations; nothing is applied until kb_memory_accept.',
+    parameters: {
+      type: 'object',
+      properties: {
+        transcripts: { type: 'boolean', description: 'Verify against DSH session transcripts (default true).' },
+        maxSessions: { type: 'integer', description: 'Max recent sessions to read for verification (default 30).' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          job: { type: 'object', additionalProperties: true },
+          operations: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          stats: { type: 'object', additionalProperties: true },
+        },
+        required: ['job', 'operations', 'stats'],
+      },
+      render: (_a, value) => [{
+        type: 'text', text: [
+          `# 记忆 dream · ${value.stats.merged} 合并 ｜ ${value.stats.replaced} 替换 ｜ ${value.stats.corrected} 对账修正 ｜ ${value.stats.insights} 洞察`,
+          `转录 ${value.stats.transcripts} 条 ｜ 活跃笔记 ${value.stats.notesActive} 条 ｜ job=${value.job.id}`,
+          '',
+          ...value.operations.map(o => `- [${o.type}] ${o.reason}${o.evidence && o.evidence.length ? ` ｜ 证据 ${o.evidence[0].sessionId}:${o.evidence[0].line}` : ''}`),
+        ].join('\n'),
+      }],
+    },
+    async execute(args) {
+      const job = await dream({
+        library: currentRoot,
+        transcripts: args.transcripts !== false,
+        maxSessions: args.maxSessions,
+      })
+      await saveDreamJob(job)
+      return { job: { id: job.id, createdAt: job.createdAt, library: job.library }, operations: job.operations, stats: job.stats }
+    },
+  }
+
+  const kbMemoryAccept = {
+    name: 'kb_memory_accept',
+    description: 'Apply operations from a dream job (backs up the memory store first). Omit opIds to apply all. insight operations are never auto-applied; merge/replace mark the older note superseded, correct marks the note stale for human review.',
+    parameters: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Dream job id from kb_memory_dream.' },
+        opIds: { type: 'array', items: { type: 'string' }, description: 'Optional operation ids to apply; omit to apply all.' },
+      },
+      required: ['jobId'], additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { applied: { type: 'array', items: { type: 'string' } } }, required: ['applied'] },
+      render: (_a, value) => [{ type: 'text', text: [
+        `已采纳 ${value.applied.length} 条记忆操作`,
+        ...(value.applied.length ? value.applied.map(x => '- ' + x) : ['（无）']),
+      ].join('\n') }],
+    },
+    async execute(args) {
+      const res = await acceptDream(args.jobId, args.opIds || null, currentRoot)
+      return { applied: res.applied }
+    },
+  }
+
+  const kbMemoryDiscard = {
+    name: 'kb_memory_discard',
+    description: 'Mark a dream job as discarded (its operations are not applied).',
+    parameters: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'], additionalProperties: false },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+      render: (_a, value) => [{ type: 'text', text: value.ok ? '已丢弃该 dream 作业' : '丢弃失败' }],
+    },
+    async execute(args) {
+      return { ok: await discardDream(args.jobId) }
     },
   }
 
@@ -2079,6 +2281,63 @@ export function apply(ctx, config = {}) {
         const data = loadAnnotations()
         return sendJson(res, 200, { annotations: data.annotations.filter(a => a.file === file) })
       }
+      case 'memory': {
+        const notes = listNotes(currentRoot, { type: url.searchParams.get('type') || undefined, status: url.searchParams.get('status') || undefined, query: url.searchParams.get('q') || undefined })
+        return sendJson(res, 200, { notes })
+      }
+      case 'memory-entry': {
+        const id = url.searchParams.get('id') || ''
+        const note = getNote(currentRoot, id)
+        if (!note) return sendJson(res, 404, { error: 'memory note not found' })
+        return sendJson(res, 200, { note })
+      }
+      case 'memory-write': {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
+        const body = await readBody(req)
+        if (!body) return sendJson(res, 400, { error: 'invalid JSON body' })
+        try {
+          const note = writeNote(currentRoot, body)
+          return sendJson(res, 200, { note })
+        } catch (e) {
+          return sendJson(res, 400, { error: String((e && e.message) ? e.message : e) })
+        }
+      }
+      case 'memory-delete': {
+        if (method !== 'DELETE') return sendJson(res, 405, { error: 'method not allowed' })
+        const id = url.searchParams.get('id') || ''
+        return sendJson(res, 200, { ok: forgetNote(currentRoot, id) })
+      }
+      case 'memory-injected': {
+        const idx = buildInjected(listNotes(currentRoot))
+        return sendJson(res, 200, { text: idx.text, total: idx.total, lines: idx.lines, bytes: idx.bytes, truncated: idx.truncated })
+      }
+      case 'dream': {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
+        const body = await readBody(req)
+        const job = await dream({
+          library: currentRoot,
+          transcripts: !(body && body.transcripts === false),
+          maxSessions: body && body.maxSessions,
+        })
+        await saveDreamJob(job)
+        return sendJson(res, 200, { job: { id: job.id, createdAt: job.createdAt }, operations: job.operations, stats: job.stats })
+      }
+      case 'dream-jobs': {
+        return sendJson(res, 200, { jobs: await listDreamJobs() })
+      }
+      case 'dream-accept': {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
+        const body = await readBody(req)
+        if (!body || !body.jobId) return sendJson(res, 400, { error: 'jobId is required' })
+        const res2 = await acceptDream(body.jobId, Array.isArray(body.opIds) ? body.opIds : null, currentRoot)
+        return sendJson(res, 200, { applied: res2.applied })
+      }
+      case 'dream-discard': {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
+        const body = await readBody(req)
+        if (!body || !body.jobId) return sendJson(res, 400, { error: 'jobId is required' })
+        return sendJson(res, 200, { ok: await discardDream(body.jobId) })
+      }
       default:
         return sendJson(res, 404, { error: 'unknown endpoint: ' + rel })
     }
@@ -2113,6 +2372,13 @@ export function apply(ctx, config = {}) {
       ctx.tools.register(kbListAnnotations),
       ctx.tools.register(kbListDefects),
       ctx.tools.register(kbPosture),
+      ctx.tools.register(kbMemoryList),
+      ctx.tools.register(kbMemoryGet),
+      ctx.tools.register(kbMemoryWrite),
+      ctx.tools.register(kbMemoryInjected),
+      ctx.tools.register(kbMemoryDream),
+      ctx.tools.register(kbMemoryAccept),
+      ctx.tools.register(kbMemoryDiscard),
     ]
     return () => { for (const d of dispose) d() }
   }, 'beach-terminal-kb: kb tools')

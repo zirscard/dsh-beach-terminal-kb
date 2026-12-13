@@ -21,6 +21,7 @@
 - **标注（高亮 + 评论）**：在正文选中文字 → 出现「高亮并评论」→ 写评论 → 保存；**若正文选不中，可用「手动标注」兜底**（手写引文 + 评论）
 - **模糊搜索**：标题/内容子串匹配，命中关键词琥珀高亮
 - **态势视图**（渐进式）：全库深扫 → 象限/族/区域过滤 → 按域 → 缺陷清单（带行号证据 + 判据 + 建议动作）→ 详情面板缺陷段
+- **记忆视图**：Claude 四层记忆看板 —— 注入层索引预览 + 笔记列表（按 type/status 分组）+ 写笔记 + 跑 dream（dry-run → 逐条采纳/丢弃，合并重复/替换过期/对账转录/浮现洞察）
 
 ## 态势视图：把「探针没深入的缺陷」摆到台面上
 
@@ -129,6 +130,12 @@
 - `kb_list_annotations` —— 列出标注（人工高亮评论 + 自动评论）
 - `kb_posture` —— 缺陷态势总览（含探针覆盖与象限计数）
 - `kb_list_defects` —— 按象限/域/族/区域列出带证据的缺陷
+- `kb_memory_list` —— 列出记忆笔记（按 type/status/关键词过滤）
+- `kb_memory_get` —— 读单条记忆
+- `kb_memory_write` —— 写/更新一条记忆（propose；无 source 拒绝）
+- `kb_memory_injected` —— 读注入层索引（MEMORY.md，≤200 行 / 25KB）
+- `kb_memory_dream` —— 跑一次离线 dreaming（dry-run，返回操作集）
+- `kb_memory_accept` / `kb_memory_discard` —— 采纳 / 丢弃 dream 操作
 
 ## 知识图谱（Obsidian 口径）
 
@@ -155,6 +162,32 @@
 
 图谱用服务端算的力导向布局（空间网格加速斥力，近似 O(n·k)），
 客户端只渲染坐标 ⇒ 上万节点也不卡。
+
+## 记忆（Claude 四层 + dreaming）
+
+「记忆」视图把 Anthropic 的四层记忆模型落到这个插件上，是一个**展示看板**，
+不是聊天增强：
+
+| 层 | 落点 | 说明 |
+|---|---|---|
+| 转录层 | `~/.dsh/sessions/<workspace>/…/session.v4.jsonl.zstd` | DSH 会话转录（只读，dreaming 的对账依据） |
+| 笔记层 | `.kb-memory.json`（插件目录） | agent 写的要点，一条一笔记，强制 `source` 与时间戳 |
+| 表示层 | （P1 预留：wiki 主题页） | 主题页 + 链接 |
+| 注入层 | `MEMORY.md`（派生物） | 从高 importance 活跃笔记派生，≤200 行 / 25KB |
+
+**dreaming = 离线整合**（零 LLM、确定性，参照 [agentdream](https://github.com/mvplab-ai/agentdream) 的形状）：
+
+```
+load(只读) → consolidate（合并重复 / 替换过期 / 立场反转）
+           → verify（拿 DSH 会话转录对账，带 file:line 引文）
+           → insights（浮现跨会话规律）→ 写 staged job + report
+```
+
+铁律：**dry-run 默认**——dream 产出的是 staged operations，只有显式「采纳」才落盘，
+且采纳前自动备份 `.kb-memory.json`（`.kb-memory-backup/`）；「丢弃」删除该 job。
+
+> 记忆严格按库源隔离（每条笔记带 `library` = kbRoot）；换源后看到的是那个库自己的记忆。
+> 笔记写入是「propose」：落盘为 active，是否进注入层由 importance 决定，不改库源原文。
 
 ## 快照语义（并发写下的诚实性）
 

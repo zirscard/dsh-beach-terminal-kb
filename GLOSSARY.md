@@ -88,6 +88,18 @@ _Avoid_: 关系图、链接图、拓扑图
 深扫结果必须标注「这是什么时候的库」。`snapshot.drift` 报告扫描期间库变了多少处；`concurrent=true` 时结果只是那一刻的快照，不当基线用。
 _Avoid_: 实时状态、当前状态
 
+**记忆**（Memory）:
+agent 在浏览这个库时写下的要点（一条一笔记，强制 source 与时间戳），与库源原文分离、不改原文。
+_Avoid_: 知识库、条目、文档
+
+**记忆层**（Memory layer）:
+Claude 四层记忆在插件里的落点：转录层（DSH 会话，只读）/ 笔记层（.kb-memory.json）/ 表示层（wiki，P1 预留）/ 注入层（MEMORY.md 派生索引，≤200 行 / 25KB）。
+_Avoid_: 记忆库、长期记忆
+
+**dreaming**（Dreaming / 离线整合）:
+用闲置算力回头看：拿笔记去跟会话转录对账，合并重复、替换过期、检测立场反转、浮现跨会话规律。dry-run 默认，产出的操作只有显式采纳才落盘。
+_Avoid_: 清理、整理、自动改写
+
 **路由层**（Route layer）:
 插件 Web 接口挂在宿主的**本地 web server**（`ctx.webServer`）上，不是远程连接层（`ctx.connection.fetch`）。
 客户端页面里的相对 URL 只打得到本地 web server；挂错层 ⇒ 面板永远「无法连接」。
