@@ -219,6 +219,47 @@ load(只读) → consolidate（合并重复 / 替换过期 / 立场反转）
 本地用软链开发看不出来，只在**发布包**里炸（`ERR_MODULE_NOT_FOUND`）。
 工作区的 `scripts/check_bundle_files.py` 是这条的门禁。
 
+## LLM Wiki 关联（Karpathy 的 LLM Wiki 模式）
+
+「LLM Wiki」不是一个产品，而是**一种模式**：LLM 持续维护一份编译出来的 wiki
+（而不是每次提问都从原文 RAG），目录形状是：
+
+```
+raw/    不可变的源材料
+wiki/   LLM 维护的知识页（按 topic 分子目录）+ index.md + log.md
+```
+
+关联记在知识页顶部的 blockquote 里（**不是 frontmatter**，这是实测样例页的写法）：
+
+```markdown
+> Sources: research-a, 2026-03-19; 2026-03-24
+> Raw: [raw/topic/2026-03-19-x.md](../../raw/topic/2026-03-19-x.md)
+> Updated: 2026-03-24
+```
+
+面板的「LLM Wiki」视图据此回答三件事：
+- **这条知识从哪来** —— 每个知识页的源（`> Raw:` 指向的文件）、来源描述、更新日期
+- **哪些源还没被编译** —— 被引用但文件不存在的源（悬挂关联，单独计数）
+- **索引漏了谁** —— index 页是「表格第一列为条目链接」的 markdown 表；
+  列出但文件不存在的记为索引悬挂，存在但没被列出的记为未列入索引
+
+统计一律带分母（如「索引覆盖 2/4」）。
+
+## Obsidian 社区插件安装
+
+面板的「Obsidian 插件」视图可以直接浏览并安装社区插件到当前 vault。
+
+- **数据源是官方清单**：`obsidianmd/obsidian-releases` 的 `community-plugins.json`（1.1 万+ 条，本地缓存 12 小时，避开 GitHub 速率限制）
+- **安装位置**：`<vault>/.obsidian/plugins/<id>/{manifest.json, main.js, styles.css}`，并写入 `.obsidian/community-plugins.json` 以启用
+- **vault 怎么找**：从当前库源往上找含 `.obsidian` 的目录（当前库不是 vault 时会明确告诉你）
+
+**安全取舍**（安装 = 把第三方代码放进你的 vault，这是供应链面）：
+- 只装**官方清单里登记的**插件，记录 repo 与版本；不做自动更新
+- 下载后核对包内 `manifest.json` 的 `id` 与清单 `id` 一致，不一致**拒绝安装**（防 repo 改名后挂马）
+- 覆盖安装先备份旧版；中途失败自动回滚，不留半成品
+- 安装按钮点下去还要再确认一次
+- 卸载只删该插件自己的目录与清单条目，不碰 vault 其它内容
+
 ## 库源变更会即时生效
 
 库源写在 `.kb-source.json`。插件会记住该文件的指纹，**变了就自动重读** ——

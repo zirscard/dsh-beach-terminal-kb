@@ -55,6 +55,8 @@ window.__ModuleLoader__.load({
       prefs: '/api/beach-terminal-kb/prefs',
       annotations: '/api/beach-terminal-kb/annotations',
       graph: '/api/beach-terminal-kb/graph',
+      llmwiki: '/api/beach-terminal-kb/llmwiki',
+      obsidian: '/api/beach-terminal-kb/obsidian-plugins',
       memory: '/api/beach-terminal-kb/memory',
       memoryInjected: '/api/beach-terminal-kb/memory-injected',
       memoryWrite: '/api/beach-terminal-kb/memory-write',
@@ -117,6 +119,26 @@ window.__ModuleLoader__.load({
       graphClusters: '连通分量',
       graphCrossDomain: '跨域节点',
       graphOnlyHubs: '只看枢纽',
+      llmwiki: 'LLM Wiki',
+      llmwikiLoading: '读取关联中…',
+      llmwikiFailed: 'LLM Wiki 关联读取失败',
+      llmwikiPages: '知识页',
+      llmwikiSources: '源材料',
+      llmwikiIndexes: '索引页',
+      llmwikiIndexed: '索引覆盖',
+      llmwikiUnlisted: '未列入索引',
+      llmwikiDangling: '索引悬挂',
+      llmwikiNoPages: '这个库里没有识别到 LLM Wiki 风格的页面',
+      llmwikiHint: '知识页顶部的 > Raw: / > Sources: / > Updated: 标记会被识别为关联',
+      obsidianPlugins: 'Obsidian 插件',
+      obsidianSearch: '搜索社区插件…',
+      obsidianInstalled: '已安装',
+      obsidianInstall: '安装',
+      obsidianUninstall: '卸载',
+      obsidianInstalling: '安装中…',
+      obsidianConfirm: '这会把第三方代码写进你的 vault。确定安装？',
+      obsidianNotVault: '当前库不是 Obsidian vault（没有 .obsidian 目录）',
+      obsidianPluginCount: '官方清单',
       graphHubs: '枢纽条目（度数最高）',
       graphOrphanList: '孤立条目（无任何连接）',
       graphDanglingList: '未解析链接',
@@ -229,6 +251,26 @@ window.__ModuleLoader__.load({
       graphClusters: 'Components',
       graphCrossDomain: 'Cross-domain',
       graphOnlyHubs: 'Hubs only',
+      llmwiki: 'LLM Wiki',
+      llmwikiLoading: 'Loading associations…',
+      llmwikiFailed: 'Failed to read LLM-wiki associations',
+      llmwikiPages: 'Wiki pages',
+      llmwikiSources: 'Sources',
+      llmwikiIndexes: 'Indexes',
+      llmwikiIndexed: 'Indexed',
+      llmwikiUnlisted: 'Unlisted',
+      llmwikiDangling: 'Dangling index',
+      llmwikiNoPages: 'No LLM-Wiki style pages found in this library',
+      llmwikiHint: 'Pages whose header carries > Raw: / > Sources: / > Updated: are recognised',
+      obsidianPlugins: 'Obsidian plugins',
+      obsidianSearch: 'Search community plugins…',
+      obsidianInstalled: 'Installed',
+      obsidianInstall: 'Install',
+      obsidianUninstall: 'Uninstall',
+      obsidianInstalling: 'Installing…',
+      obsidianConfirm: 'This writes third-party code into your vault. Install anyway?',
+      obsidianNotVault: 'This library is not an Obsidian vault (no .obsidian directory)',
+      obsidianPluginCount: 'Registry',
       graphHubs: 'Hub entries (highest degree)',
       graphOrphanList: 'Orphan entries (no links)',
       graphDanglingList: 'Unresolved links',
@@ -558,6 +600,43 @@ window.__ModuleLoader__.load({
 .btkb-graph-list button:hover { color: var(--ds-signal); text-decoration: underline; }
 .btkb-graph-badge { color: var(--ds-muted); font-size: 10px; }
 .btkb-graph-dang { color: #d29922; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- LLM Wiki 关联 ---- */
+.btkb-llmwiki { display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
+.btkb-llmwiki-stats { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--ds-muted); font-family: var(--ds-font-mono); }
+.btkb-llmwiki-stats .is-warn { color: #d29922; }
+.btkb-llmwiki-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; overflow: auto; flex: 1; min-height: 0; }
+.btkb-llmwiki-col h4, .btkb-llmwiki-sec h4 { margin: 0 0 6px; font-size: 11px; color: var(--ds-muted); font-weight: normal; text-transform: uppercase; letter-spacing: 0.08em; }
+.btkb-llmwiki-sec { margin-top: 12px; }
+.btkb-llmwiki-list { list-style: none; margin: 0; padding: 0; font-size: 11px; font-family: var(--ds-font-mono); }
+.btkb-llmwiki-list li { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+.btkb-llmwiki-title { background: none; border: none; color: var(--ds-text); cursor: pointer; padding: 0; font: inherit; text-align: left; }
+.btkb-llmwiki-title:hover { color: var(--ds-signal); text-decoration: underline; }
+.btkb-llmwiki-meta { color: var(--ds-muted); font-size: 10px; }
+.btkb-llmwiki-src { color: var(--ds-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.btkb-llmwiki-src.is-dead { color: #d29922; }
+
+/* ---- Obsidian 插件 ---- */
+.btkb-obs { display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
+.btkb-obs-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.btkb-obs-search { flex: 1; min-width: 180px; background: rgba(255,255,255,0.04); border: 1px solid var(--ds-border); color: var(--ds-text); padding: 4px 8px; border-radius: 4px; font: inherit; font-size: 12px; }
+.btkb-obs-count, .btkb-obs-vault { color: var(--ds-muted); font-size: 10px; font-family: var(--ds-font-mono); }
+.btkb-obs-vault { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; }
+.btkb-obs-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; overflow: auto; flex: 1; min-height: 0; }
+.btkb-obs-col h4 { margin: 0 0 6px; font-size: 11px; color: var(--ds-muted); font-weight: normal; text-transform: uppercase; letter-spacing: 0.08em; }
+.btkb-obs-list { list-style: none; margin: 0; padding: 0; font-size: 11px; }
+.btkb-obs-list li { padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
+.btkb-obs-row { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.btkb-obs-name { color: var(--ds-text); }
+.btkb-obs-id, .btkb-obs-author { color: var(--ds-muted); font-size: 10px; font-family: var(--ds-font-mono); }
+.btkb-obs-desc { color: var(--ds-muted); font-size: 10px; margin: 2px 0 4px; }
+.btkb-obs-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.btkb-obs-install, .btkb-obs-uninstall { background: none; border: 1px solid var(--ds-border); color: var(--ds-text); padding: 1px 7px; border-radius: 3px; cursor: pointer; font: inherit; font-size: 10px; }
+.btkb-obs-install:hover, .btkb-obs-uninstall:hover { border-color: var(--ds-signal); color: var(--ds-signal); }
+.btkb-obs-badge { color: var(--ds-muted); font-size: 10px; border: 1px solid var(--ds-border); border-radius: 2px; padding: 0 5px; }
+.btkb-obs-badge.is-on { color: #3fbf7f; border-color: #3fbf7f; }
+.btkb-obs-confirm { color: #d29922; font-size: 10px; display: inline-flex; gap: 6px; align-items: center; }
+.btkb-obs-yes { background: none; border: 1px solid #d29922; color: #d29922; padding: 1px 7px; border-radius: 3px; cursor: pointer; font: inherit; font-size: 10px; }
 .btkb-memory { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .btkb-mem-stats { flex: none; display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--ds-border); font-family: var(--ds-font-mono); font-size: 11px; color: var(--ds-text); }
 .btkb-mem-muted { color: var(--ds-muted); }
@@ -935,6 +1014,137 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'btkb-posture-card' }, [
         h('div', { className: 'btkb-posture-card-title' }, [h('span', null, title), extra ? h('span', null, extra) : null]),
         children,
+      ]);
+    }
+
+    /**
+     * LLM Wiki 关联视图：这条知识从哪来。
+     *
+     * 识别的是知识页顶部的 `> Raw:` / `> Sources:` / `> Updated:` 标记
+     * （不是 frontmatter —— LLM Wiki 的样例页就是这么写的）。
+     */
+    function LlmWikiView({ data, onSelect, t }) {
+      const stats = data.stats || {};
+      const pages = data.pages || [];
+      const sources = data.sources || [];
+      const dangling = data.danglingIndex || [];
+      const unlisted = data.unlistedPages || [];
+      const srcOf = new Map(sources.map(s => [s.id, s]));
+
+      if (!pages.length) {
+        return h('div', { className: 'btkb-empty' }, [
+          h('div', { className: 'btkb-empty-title' }, t('llmwikiNoPages')),
+          h('div', { className: 'btkb-empty-hint' }, t('llmwikiHint')),
+        ]);
+      }
+
+      return h('div', { className: 'btkb-llmwiki' }, [
+        h('div', { className: 'btkb-llmwiki-stats' }, [
+          h('span', null, t('llmwikiPages') + ' ' + (stats.pages || 0)),
+          h('span', null, t('llmwikiSources') + ' ' + (stats.sources || 0)),
+          h('span', null, t('llmwikiIndexes') + ' ' + (stats.indexes || 0)),
+          h('span', null, t('llmwikiIndexed') + ' ' + (stats.indexedPages || 0) + '/' + (stats.pages || 0)),
+          (stats.unlistedPages || 0) ? h('span', { className: 'is-warn' }, t('llmwikiUnlisted') + ' ' + stats.unlistedPages) : null,
+          (stats.danglingIndex || 0) ? h('span', { className: 'is-warn' }, t('llmwikiDangling') + ' ' + stats.danglingIndex) : null,
+        ].filter(Boolean)),
+        h('div', { className: 'btkb-llmwiki-cols' }, [
+          h('div', { className: 'btkb-llmwiki-col' }, [
+            h('h4', null, t('llmwikiPages')),
+            h('ul', { className: 'btkb-llmwiki-list' }, pages.map(p => h('li', { key: 'pg-' + p.id }, [
+              h('button', { type: 'button', className: 'btkb-llmwiki-title', onClick: () => onSelect && onSelect(p.id) }, p.id),
+              p.updated ? h('span', { className: 'btkb-llmwiki-meta' }, p.updated) : null,
+              p.rawId ? h('span', { className: 'btkb-llmwiki-src' + (p.rawAlive ? '' : ' is-dead'),
+                title: p.rawId }, '→ ' + p.rawId) : null,
+              p.sources ? h('span', { className: 'btkb-llmwiki-src', title: p.sources }, '源: ' + p.sources.slice(0, 60)) : null,
+            ].filter(Boolean)))),
+          ]),
+          h('div', { className: 'btkb-llmwiki-col' }, [
+            h('h4', null, t('llmwikiSources')),
+            h('ul', { className: 'btkb-llmwiki-list' }, sources.map(s => h('li', { key: 'src-' + s.id }, [
+              h('span', { className: 'btkb-llmwiki-title' }, s.id),
+              h('span', { className: 'btkb-llmwiki-meta' }, '← ' + (s.linkedFrom || []).length + ' 页'),
+            ]))),
+            unlisted.length ? h('div', { className: 'btkb-llmwiki-sec' }, [
+              h('h4', null, t('llmwikiUnlisted') + ' (' + unlisted.length + ')'),
+              h('ul', { className: 'btkb-llmwiki-list' }, unlisted.slice(0, 20).map(x =>
+                h('li', { key: 'unl-' + x }, h('button', { type: 'button', onClick: () => onSelect && onSelect(x) }, x)))),
+            ]) : null,
+            dangling.length ? h('div', { className: 'btkb-llmwiki-sec' }, [
+              h('h4', null, t('llmwikiDangling') + ' (' + dangling.length + ')'),
+              h('ul', { className: 'btkb-llmwiki-list' }, dangling.slice(0, 20).map((d, i) =>
+                h('li', { key: 'dng-' + i }, h('span', { className: 'btkb-llmwiki-src is-dead' },
+                  (d.index || '') + ' → ' + (d.target || ''))))),
+            ]) : null,
+          ].filter(Boolean)),
+        ]),
+      ]);
+    }
+
+    /**
+     * Obsidian 社区插件视图：搜索官方清单、看已装、装/卸。
+     *
+     * 安装会把**第三方代码**写进 vault ⇒ 按钮点下去要再确认一次。
+     */
+    function ObsidianPluginsView({ data, onAction, busy, t }) {
+      const [q, setQ] = useState('')
+      const [confirmId, setConfirmId] = useState(null)
+      const results = data.results || [];
+      const installed = data.installed || [];
+
+      return h('div', { className: 'btkb-obs' }, [
+        h('div', { className: 'btkb-obs-bar' }, [
+          h('input', {
+            className: 'btkb-obs-search', type: 'text', value: q,
+            placeholder: t('obsidianSearch'),
+            onChange: (e) => setQ(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') onAction('search', q) },
+          }),
+          h('button', { type: 'button', className: 'btkb-toggle', onClick: () => onAction('search', q) }, t('obsidianSearch')),
+          data.total ? h('span', { className: 'btkb-obs-count' }, t('obsidianPluginCount') + ' ' + data.total) : null,
+          data.vaultRoot ? h('span', { className: 'btkb-obs-vault' }, 'vault: ' + data.vaultRoot) : null,
+        ].filter(Boolean)),
+        h('div', { className: 'btkb-obs-cols' }, [
+          h('div', { className: 'btkb-obs-col' }, [
+            h('h4', null, t('obsidianPlugins') + (data.total ? ' (' + data.total + ')' : '')),
+            h('ul', { className: 'btkb-obs-list' }, results.map(r => h('li', { key: 'r-' + r.id }, [
+              h('div', { className: 'btkb-obs-row' }, [
+                h('span', { className: 'btkb-obs-name' }, r.name || r.id),
+                h('span', { className: 'btkb-obs-id' }, r.id),
+                h('span', { className: 'btkb-obs-author' }, r.author || ''),
+              ]),
+              h('div', { className: 'btkb-obs-desc' }, r.description || ''),
+              h('div', { className: 'btkb-obs-actions' }, [
+                r.installed
+                  ? h('span', { className: 'btkb-obs-badge' }, t('obsidianInstalled'))
+                  : (confirmId === r.id
+                    ? h('span', { className: 'btkb-obs-confirm' }, [
+                      h('span', null, t('obsidianConfirm')),
+                      h('button', { type: 'button', className: 'btkb-obs-yes', onClick: () => { setConfirmId(null); onAction('install', r.id) } }, t('obsidianInstall')),
+                      h('button', { type: 'button', onClick: () => setConfirmId(null) }, '×'),
+                    ])
+                    : h('button', { type: 'button', className: 'btkb-obs-install', onClick: () => setConfirmId(r.id) }, t('obsidianInstall'))),
+              ]),
+            ]))),
+          ]),
+          h('div', { className: 'btkb-obs-col' }, [
+            h('h4', null, t('obsidianInstalled') + ' (' + installed.length + ')'),
+            h('ul', { className: 'btkb-obs-list' }, installed.map(p => h('li', { key: 'i-' + p.id }, [
+              h('div', { className: 'btkb-obs-row' }, [
+                h('span', { className: 'btkb-obs-name' }, p.name || p.id),
+                h('span', { className: 'btkb-obs-id' }, p.id),
+                p.version ? h('span', { className: 'btkb-obs-author' }, 'v' + p.version) : null,
+              ].filter(Boolean)),
+              h('div', { className: 'btkb-obs-actions' }, [
+                h('span', { className: 'btkb-obs-badge' + (p.enabled ? ' is-on' : '') }, p.enabled ? '已启用' : '未启用'),
+                h('button', {
+                  type: 'button', className: 'btkb-obs-uninstall',
+                  onClick: () => { if (confirmId === 'un-' + p.id) { setConfirmId(null); onAction('uninstall', p.id) } else setConfirmId('un-' + p.id) },
+                }, t('obsidianUninstall')),
+                confirmId === 'un-' + p.id ? h('span', { className: 'btkb-obs-confirm' }, '确定删除该插件目录？') : null,
+              ]),
+            ]))),
+          ]),
+        ]),
       ]);
     }
 
@@ -1613,6 +1823,13 @@ window.__ModuleLoader__.load({
       const [postureBusy, setPostureBusy] = useState(false);
       const [postureMode, setPostureMode] = useState(false);
       const [graphMode, setGraphMode] = useState(false);
+      const [llmMode, setLlmMode] = useState(false);
+      const [llm, setLlm] = useState(null);
+      const [llmBusy, setLlmBusy] = useState(false);
+      const [llmMsg, setLlmMsg] = useState('');
+      const [obsMode, setObsMode] = useState(false);
+      const [obs, setObs] = useState(null);
+      const [obsBusy, setObsBusy] = useState(false);
       const [memoryMode, setMemoryMode] = useState(false);
       const [graph, setGraph] = useState(null);
       const [graphBusy, setGraphBusy] = useState(false);
@@ -1795,6 +2012,58 @@ window.__ModuleLoader__.load({
         setSearchResults(null);
       }, [memoryMode]);
 
+      // LLM Wiki 关联视图
+      const toggleLlm = useCallback(() => {
+        if (llmMode) { setLlmMode(false); return; }
+        setLlmMode(true);
+        setGraphMode(false);
+        setObsMode(false);
+        setChangedOnly(false);
+        setQuery('');
+        setSearchResults(null);
+        if (llm) return;
+        setLlmBusy(true);
+        setLlmMsg(t('llmwikiLoading'));
+        fetch(API.llmwiki)
+          .then(r => r.json())
+          .then(d => { setLlm(d); setLlmBusy(false); setLlmMsg('') })
+          .catch(() => { setLlmBusy(false); setLlmMsg(''); setLlm({ stats: {}, pages: [], error: t('llmwikiFailed') }) });
+      }, [llmMode, llm, t]);
+
+      // Obsidian 社区插件
+      // 注意：直接拼相对路径，不用 new URL(..., location.origin) ——
+      // 后者在 origin 为 "null" 的环境（about:blank）会抛 Invalid base URL。
+      const obsAction = useCallback((action, arg) => {
+        setObsBusy(true);
+        try {
+          const qs = new URLSearchParams({ action })
+          if (action === 'search' && arg) qs.set('q', arg)
+          if ((action === 'install' || action === 'uninstall') && arg) qs.set('id', arg)
+          fetch(API.obsidian + '?' + qs.toString())
+            .then(r => r.json())
+            .then(d => {
+              if (d && d.error) { setObs({ ...(obs || {}), error: d.error }); setObsBusy(false); return; }
+              setObs(d); setObsBusy(false);
+            })
+            .catch(() => { setObsBusy(false); setObs({ ...(obs || {}), error: t('llmwikiFailed') }) });
+        } catch (e) {
+          setObsBusy(false);
+          setObs({ ...(obs || {}), error: String((e && e.message) || e) });
+        }
+      }, [obs, t]);
+
+      const toggleObs = useCallback(() => {
+        if (obsMode) { setObsMode(false); return; }
+        setObsMode(true);
+        setLlmMode(false);
+        setGraphMode(false);
+        setChangedOnly(false);
+        setQuery('');
+        setSearchResults(null);
+        if (obs) return;
+        obsAction('search', '');
+      }, [obsMode, obs, obsAction]);
+
       // 文本选中捕获
       // 宿主（DSH）默认对多数区域 user-select:none，且面板可能渲染在 shadow root 里 ⇒
       // ① 显式允许正文可选（CSS）；② 从事件所在文档/根节点取选区，而不是只认 window；
@@ -1884,6 +2153,14 @@ window.__ModuleLoader__.load({
       let centerContent;
       if (memoryMode) {
         centerContent = h(MemoryView, { t });
+      } else if (llmMode) {
+        centerContent = llmBusy
+          ? h('div', { className: 'btkb-treeloading' }, llmMsg || t('llmwikiLoading'))
+          : llm
+            ? h(LlmWikiView, { data: llm, onSelect: selectFile, t })
+            : h('div', { className: 'btkb-treeloading' }, t('llmwikiFailed'));
+      } else if (obsMode) {
+        centerContent = h(ObsidianPluginsView, { data: obs || {}, onAction: obsAction, busy: obsBusy, t });
       } else if (graphMode) {
         centerContent = graphBusy
           ? h('div', { className: 'btkb-treeloading' }, graphMsg || t('graphLoading'))
@@ -1925,6 +2202,8 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'btkb-toggle' + (changedOnly ? ' is-on' : ''), onClick: toggleChanged }, t('changedOnly')),
               h('button', { type: 'button', className: 'btkb-toggle' + (postureMode ? ' is-on' : ''), onClick: togglePosture, disabled: postureBusy }, postureBusy ? t('postureScan') : t('posture')),
               h('button', { type: 'button', className: 'btkb-toggle' + (graphMode ? ' is-on' : ''), onClick: toggleGraph, disabled: graphBusy }, graphBusy ? t('graphLoading') : t('graph')),
+              h('button', { type: 'button', className: 'btkb-toggle' + (llmMode ? ' is-on' : ''), onClick: toggleLlm, disabled: llmBusy }, llmBusy ? t('llmwikiLoading') : t('llmwiki')),
+              h('button', { type: 'button', className: 'btkb-toggle' + (obsMode ? ' is-on' : ''), onClick: toggleObs, disabled: obsBusy }, obsBusy ? t('obsidianInstalling') : t('obsidianPlugins')),
               h('button', { type: 'button', className: 'btkb-toggle' + (memoryMode ? ' is-on' : ''), onClick: toggleMemory }, t('memory')),
             ]),
             h('div', { className: 'btkb-center-scroll' }, centerContent),

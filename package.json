@@ -16,6 +16,8 @@
     "client.js",
     "memory.js",
     "graph.js",
+    "obsidian.js",
+    "llmwiki.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

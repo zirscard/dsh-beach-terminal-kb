@@ -80,6 +80,12 @@ _Avoid_: 忽略、过滤、白名单
 正文无法被选中时的兜底标注方式：手写引文与评论，走与「高亮并评论」相同的落库路径。
 _Avoid_: 补充输入、替代标注
 
+**LLM Wiki**（LLM Wiki pattern）:
+Karpathy 提出的知识组织模式：LLM 持续维护一份编译出来的 wiki（不是每次提问都从原文 RAG）。
+目录形状 raw/（不可变源材料）+ wiki/（知识页 + index.md + log.md）；
+关联记在知识页顶部的 `> Raw:` / `> Sources:` / `> Updated:` 标记里。
+_Avoid_: 知识图谱（那是本插件的视图，不是这个模式）
+
 **加载门禁**（Load gate）:
 宿主激活插件时对工具的校验。output.schema 必须落在 DSH 支持的 JSON Schema 子集内（additionalProperties 只能是布尔），且 output 必须同时给 schema 与 render。任一不过 ⇒ 插件 fiber failed ⇒ 面板不出现。
 _Avoid_: 激活检查、插件校验

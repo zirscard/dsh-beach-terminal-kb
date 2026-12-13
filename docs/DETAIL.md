@@ -65,6 +65,22 @@ UI 与 agent 工具（`kb_graph`）共用同一份数据。
 以及**扫描期间库变了多少**（逐条比对文件指纹的 added/removed/modified，不是数 IO 错误）。
 `concurrent=true` ⇒ 结果只是那一刻的快照，不应当作基线用。
 
+## LLM Wiki 层（llmwiki.js）
+
+识别 Karpathy 的 LLM Wiki 模式：知识页顶部 blockquote 的 `> Raw:` / `> Sources:` / `> Updated:` 标记，
+index 页是「表格第一列为条目链接」的 markdown 表。产出「源 → 知识页 → 索引」的机读关联。
+
+统计口径：被引用到的源总数（含指向不存在文件的）、其中真实存在的、悬挂关联、
+索引覆盖数/总页数、索引悬挂条目、未列入索引的页。
+
+## Obsidian 插件层（obsidian.js）
+
+社区插件清单来自 Obsidian 官方 `obsidianmd/obsidian-releases` 的 `community-plugins.json`；
+安装写 `<vault>/.obsidian/plugins/<id>/` 并更新 `.obsidian/community-plugins.json`。
+
+安全边界：只装清单内的插件；下载后核对 manifest 的 id 与清单一致（不一致拒绝）；
+覆盖安装先备份、失败回滚；卸载只删自己的目录与清单条目。
+
 ## 加载门禁
 
 宿主激活插件时校验工具：output.schema 必须是 DSH 支持的 JSON Schema 子集

@@ -16,6 +16,8 @@
 import { readFile, readdir, stat, open } from 'node:fs/promises'
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { buildGraph, layoutGraph, buildCanvas } from './graph.js'
+import { buildLlmWikiGraph } from './llmwiki.js'
+import { getRegistry, listInstalled, searchRegistry, installPlugin, uninstallPlugin, findVaultRoot } from './obsidian.js'
 import {
   listNotes, getNote, writeNote, forgetNote, buildInjected,
   dream, saveDreamJob, listDreamJobs, getDreamJob, acceptDream, discardDream,
@@ -1631,6 +1633,46 @@ export function apply(ctx, config = {}) {
     return currentRoot
   }
 
+  /**
+   * LLM Wiki 关联视图：源 → 知识页 → 索引 的机读结构。
+   *
+   * 识别规则见 llmwiki.js：知识页顶部的 `> Raw:` / `> Sources:` / `> Updated:` 标记，
+   * index 页是「表格第一列为条目链接」的 markdown 表。
+   */
+  async function getLlmWiki(root, cfg) {
+    const errors = { readdirFailures: 0 }
+    const files = await collectAllFilesForScan(root, cfg, errors)
+    const existingIds = new Set(files.map(fp => relative(root, fp).split(sep).join('/')))
+    const contentOf = new Map()
+    for (const fp of files) {
+      const id = relative(root, fp).split(sep).join('/')
+      try {
+        const st = await stat(fp)
+        if (st.size > DEEP_READ_MAX) continue
+        if (!GRAPH_EXT.has(extname(fp).toLowerCase())) continue
+        contentOf.set(id, await readFile(fp, 'utf8'))
+      } catch { /* 期间被删 ⇒ 跳过 */ }
+    }
+    const wiki = buildLlmWikiGraph(root, contentOf, existingIds)
+    return {
+      root,
+      stats: wiki.stats,
+      pages: wiki.pages,
+      sources: wiki.sources,
+      indexes: wiki.indexes,
+      edges: wiki.edges,
+      danglingIndex: wiki.danglingIndex,
+      unlistedPages: wiki.unlistedPages,
+      errors,
+    }
+  }
+
+  /** 当前库是不是一个 Obsidian vault（往上找 .obsidian）⇒ 插件安装的目标。 */
+  async function detectVaultRoot(root) {
+    const found = await findVaultRoot(root)
+    return found || root
+  }
+
   const kbListDomains = {
     name: 'kb_list_domains',
     description: 'List the domains (top-level folders) of the local knowledge base, each with its entry count. Call this first to discover what is available.',
@@ -1971,6 +2013,136 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  /* LLM Wiki 关联视图：这条知识从哪来、哪些源还没编译、索引漏了谁。 */
+  const kbLlmWiki = {
+    name: 'kb_llm_wiki',
+    description: 'Show LLM-wiki style associations in the knowledge base: which source material each compiled wiki page came from (via the > Raw: marker), which pages are listed in the index, and which index entries point at files that do not exist. Use it to trace a claim back to its source and to check index integrity.',
+    parameters: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Max wiki pages to return (default 200).' } },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          root: { type: 'string' },
+          stats: { type: 'object', additionalProperties: true },
+          pages: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          sources: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          indexes: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          danglingIndex: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          unlistedPages: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['root', 'stats'],
+      },
+      render: (_a, value) => [{ type: 'text', text: [
+        `# LLM Wiki 关联 · ${value.root}`,
+        `知识页 ${value.stats.pages} ｜ 源 ${value.stats.sources}（raw/ 下 ${value.stats.rawSources}）｜ 索引页 ${value.stats.indexes}`,
+        `带源引用的页 ${value.stats.pagesWithRaw} ｜ 源文件真实存在 ${value.stats.aliveRaw}`,
+        `索引覆盖 ${value.stats.indexedPages}/${value.stats.pages} ｜ 未被索引列出 ${value.stats.unlistedPages} ｜ 索引悬挂 ${value.stats.danglingIndex}`,
+        ...(value.pages || []).slice(0, 10).map(p => `- ${p.id}${p.updated ? ' ｜ ' + p.updated : ''}${p.rawId ? ' ｜ 源 ' + p.rawId : ''}${p.rawId && !p.rawAlive ? '（源缺失）' : ''}`),
+      ].join('\n') }],
+    },
+    async execute(args) {
+      const g = await getLlmWiki(currentRootIfFresh(), loadBaseline())
+      const limit = Math.max(1, Math.min(2000, Number(args.limit) || 200))
+      return {
+        root: g.root,
+        stats: g.stats,
+        pages: g.pages.slice(0, limit),
+        sources: g.sources.slice(0, limit),
+        indexes: g.indexes,
+        danglingIndex: g.danglingIndex.slice(0, limit),
+        unlistedPages: g.unlistedPages.slice(0, limit),
+      }
+    },
+  }
+
+  /* Obsidian 社区插件：浏览官方清单、看已装、装/卸。 */
+  const kbObsidianPlugins = {
+    name: 'kb_obsidian_plugins',
+    description: 'Browse the official Obsidian community plugin registry and the plugins installed in the current vault. Use action="search" (default) to find plugins by name or id, action="installed" to list what is installed, action="install" to install one from the registry, action="uninstall" to remove an installed one. Installing writes third-party code into the vault, so it must be confirmed deliberately.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['search', 'installed', 'install', 'uninstall'], description: 'What to do (default: search).' },
+        query: { type: 'string', description: 'Search text for action="search" (matches id, name, author, description).' },
+        id: { type: 'string', description: 'Plugin id for action="install" / "uninstall".' },
+        limit: { type: 'integer', description: 'Max results (default 50, max 200).' },
+        vault: { type: 'string', description: 'Vault root (default: the library source, or the nearest ancestor containing .obsidian).' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          vaultRoot: { type: 'string' },
+          action: { type: 'string' },
+          total: { type: 'integer' },
+          results: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          installed: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          enabled: { type: 'array', items: { type: 'string' } },
+          error: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      render: (_a, value) => [{ type: 'text', text: [
+        value.error ? `错误：${value.error}` : [
+          `# Obsidian 社区插件 · ${value.action}`,
+          value.total ? `官方清单共 ${value.total} 个` : '',
+          value.vaultRoot ? `vault：${value.vaultRoot}` : '',
+          ...(value.results || []).slice(0, 15).map(r => `- ${r.name}（${r.id}）${r.installed ? ' ✔已装' : ''} · ${r.repo}`),
+          ...(value.installed || []).length ? [`已装：${value.installed.map(i => i.id + (i.enabled ? '（启用）' : '（未启用）')).join('、')}`] : [],
+        ].filter(Boolean).join('\n'),
+      ].join('\n') }],
+    },
+    async execute(args) {
+      const action = args.action || 'search'
+      const vaultRoot = args.vault || await detectVaultRoot(currentRootIfFresh())
+      if (action === 'installed') {
+        const inst = await listInstalled(vaultRoot)
+        return { action, vaultRoot, installed: inst.installed, enabled: inst.enabled }
+      }
+      if (action === 'install') {
+        const id = args.id || ''
+        if (!id) return { action, vaultRoot, error: 'id is required' }
+        const list = await getRegistry(STATE_DIR)
+        const entry = list.find(x => x.id === id)
+        if (!entry) return { action, vaultRoot, error: `插件 ${id} 不在官方清单里（只装清单内的插件）` }
+        try {
+          const r = await installPlugin(vaultRoot, entry, { enable: true })
+          return { action, vaultRoot, results: [{ ...r }], installed: (await listInstalled(vaultRoot)).installed }
+        } catch (e) {
+          return { action, vaultRoot, error: String((e && e.message) || e) }
+        }
+      }
+      if (action === 'uninstall') {
+        const id = args.id || ''
+        if (!id) return { action, vaultRoot, error: 'id is required' }
+        try {
+          const r = await uninstallPlugin(vaultRoot, id)
+          return { action, vaultRoot, results: [{ ...r }], installed: (await listInstalled(vaultRoot)).installed }
+        } catch (e) {
+          return { action, vaultRoot, error: String((e && e.message) || e) }
+        }
+      }
+      const list = await getRegistry(STATE_DIR)
+      const limit = Math.max(1, Math.min(200, Number(args.limit) || 50))
+      const results = searchRegistry(list, args.query || '', limit)
+      const inst = await listInstalled(vaultRoot).catch(() => ({ installed: [] }))
+      const installedIds = new Set((inst.installed || []).map(x => x.id))
+      return {
+        action,
+        vaultRoot,
+        total: list.length,
+        results: results.map(x => ({ ...x, installed: installedIds.has(x.id) })),
+        installed: inst.installed || [],
+      }
+    },
+  }
+
   const kbMemoryGet = {
     name: 'kb_memory_get',
     description: 'Get one memory note in full by id.',
@@ -2292,6 +2464,55 @@ export function apply(ctx, config = {}) {
           layoutCoverage: g.layoutCoverage,
         })
       }
+      case 'llmwiki': {
+        const g = await getLlmWiki(currentRootIfFresh(), loadBaseline())
+        return sendJson(res, 200, g)
+      }
+      case 'obsidian-plugins': {
+        const url2 = new URL(req.url || '/', 'http://localhost')
+        const action = url2.searchParams.get('action') || 'search'
+        const q = url2.searchParams.get('q') || ''
+        const vaultRoot = url2.searchParams.get('vault') || await detectVaultRoot(currentRootIfFresh())
+        if (action === 'installed') {
+          const inst = await listInstalled(vaultRoot)
+          return sendJson(res, 200, { vaultRoot, ...inst })
+        }
+        if (action === 'install') {
+          const id = url2.searchParams.get('id') || ''
+          if (!id) return sendJson(res, 400, { error: 'id is required' })
+          const list = await getRegistry(STATE_DIR)
+          const entry = list.find(x => x.id === id)
+          if (!entry) return sendJson(res, 404, { error: `插件 ${id} 不在官方清单里（只装清单内的插件）` })
+          try {
+            const r = await installPlugin(vaultRoot, entry, { enable: url2.searchParams.get('enable') !== '0' })
+            return sendJson(res, 200, { installed: r, vaultRoot })
+          } catch (e) {
+            return sendJson(res, 500, { error: String((e && e.message) || e) })
+          }
+        }
+        if (action === 'uninstall') {
+          const id = url2.searchParams.get('id') || ''
+          if (!id) return sendJson(res, 400, { error: 'id is required' })
+          try {
+            const r = await uninstallPlugin(vaultRoot, id)
+            return sendJson(res, 200, { ...r, vaultRoot })
+          } catch (e) {
+            return sendJson(res, 500, { error: String((e && e.message) || e) })
+          }
+        }
+        // 默认：搜索清单
+        const list = await getRegistry(STATE_DIR)
+        const results = searchRegistry(list, q, Math.min(200, Number(url2.searchParams.get('limit')) || 50))
+        const inst = await listInstalled(vaultRoot).catch(() => ({ installed: [] }))
+        const installedIds = new Set((inst.installed || []).map(x => x.id))
+        return sendJson(res, 200, {
+          vaultRoot,
+          total: list.length,
+          query: q,
+          results: results.map(x => ({ ...x, installed: installedIds.has(x.id) })),
+          installed: inst.installed || [],
+        })
+      }
       case 'inspect': {
         if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
         return sendJson(res, 200, await inspectLibrary(currentRootIfFresh()))
@@ -2409,6 +2630,8 @@ export function apply(ctx, config = {}) {
     const dispose = [
       ctx.tools.register(kbListDomains),
       ctx.tools.register(kbGraph),
+      ctx.tools.register(kbLlmWiki),
+      ctx.tools.register(kbObsidianPlugins),
       ctx.tools.register(kbListEntries),
       ctx.tools.register(kbGetEntry),
       ctx.tools.register(kbListAnnotations),

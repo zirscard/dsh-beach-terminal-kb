@@ -9,3 +9,4 @@ node_modules/
 .kb-memory.json
 .kb-dreams/
 .kb-memory-backup/
+.kb-obsidian-registry.json
