@@ -14,7 +14,7 @@
  */
 
 import { readFile, readdir, stat, open } from 'node:fs/promises'
-import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { buildGraph, layoutGraph, buildCanvas } from './graph.js'
 import {
   listNotes, getNote, writeNote, forgetNote, buildInjected,
@@ -1569,6 +1569,8 @@ export function apply(ctx, config = {}) {
 
   // 换源持久化：优先读插件自己的状态文件，否则回落 config.kbRoot。
   let currentRoot = defaultRoot
+  /** 状态文件的 mtime:size 指纹，用来发现「库源被外部改了」。 */
+  let sourceStamp = null
   if (existsSync(STATE_FILE)) {
     try {
       const saved = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
@@ -1579,14 +1581,54 @@ export function apply(ctx, config = {}) {
   if (typeof process.env.BTK_ROOT === 'string' && process.env.BTK_ROOT.trim()) {
     currentRoot = process.env.BTK_ROOT.trim()
   }
+  sourceStamp = stateFileStamp()
 
   function persistRoot(root) {
     try {
       writeFileSync(STATE_FILE, JSON.stringify({ root }, null, 2))
+      sourceStamp = stateFileStamp()
       return true
     } catch {
       return false
     }
+  }
+
+  /* ---- 库源变更感知 ----------------------------------------------------
+   * 为什么需要：库源是模块级状态，只在插件加载时读一次 ⇒ 用户（或另一个会话、
+   * 或一次手工编辑）改了 .kb-source.json 之后，运行中的宿主仍拿着旧值。
+   * 实测踩到：把库源从 skills 子目录改回工作区根后，插件仍报 61 条，
+   * 而真实库是 3.2 万条 —— 差 500 倍，且没有任何提示。
+   * 修法：记住状态文件的 mtime+size；每次用库源前若发现变了就重读。
+   * 代价：一次 stat（微秒级）。
+   */
+  function stateFileStamp() {
+    try {
+      const st = statSync(STATE_FILE)
+      return `${st.mtimeMs}:${st.size}`
+    } catch {
+      return null
+    }
+  }
+
+  /** 库源可能已被外部改动 ⇒ 需要时重读。返回当前库源。 */
+  function currentRootIfFresh() {
+    const stamp = stateFileStamp()
+    if (stamp !== sourceStamp) {
+      const fresh = defaultRoot
+      try {
+        const saved = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
+        if (saved && typeof saved.root === 'string' && saved.root) currentRoot = saved.root
+        else currentRoot = fresh
+      } catch {
+        currentRoot = fresh
+      }
+      sourceStamp = stamp
+    }
+    // 环境变量优先级最高（调试用）
+    if (typeof process.env.BTK_ROOT === 'string' && process.env.BTK_ROOT.trim()) {
+      currentRoot = process.env.BTK_ROOT.trim()
+    }
+    return currentRoot
   }
 
   const kbListDomains = {
@@ -1611,7 +1653,7 @@ export function apply(ctx, config = {}) {
       render: (_a, value) => [{ type: 'text', text: value.domains.map(d => `- ${d.name} (${d.count})`).join('\n') || '(无知识域)' }],
     },
     async execute() {
-      const kb = await scanTopLevel(currentRoot)
+      const kb = await scanTopLevel(currentRootIfFresh())
       return { domains: kb.domains.map(d => ({ id: d.id, name: d.name, count: d.count })) }
     },
   }
@@ -1634,7 +1676,7 @@ export function apply(ctx, config = {}) {
     async execute(args) {
       const query = typeof args.query === 'string' ? args.query : ''
       const domainFilter = typeof args.domain === 'string' ? args.domain : ''
-      const domains = await scanFlatDomains(currentRoot, domainFilter)
+      const domains = await scanFlatDomains(currentRootIfFresh(), domainFilter)
       const result = []
       for (const domain of domains) {
         for (const entry of domain.entries) {
@@ -1672,7 +1714,7 @@ export function apply(ctx, config = {}) {
       render: (_a, value) => [{ type: 'text', text: [`# ${value.title}`, `(${value.domainName} · ${value.updatedAt} · git:${value.git})`, '', value.content, '', `反向链接: ${value.backlinks.join('、') || '—'}`, `断链: ${value.brokenLinks.join('、') || '—'}`].join('\n') }],
     },
     async execute(args) {
-      const entry = await readEntry(currentRoot, args.id)
+      const entry = await readEntry(currentRootIfFresh(), args.id)
       if (!entry) throw new Error(`entry "${args.id}" not found`)
       return entry
     },
@@ -1697,7 +1739,7 @@ export function apply(ctx, config = {}) {
       const data = loadAnnotations()
       let list = data.annotations
       if (typeof args.entry === 'string' && args.entry) {
-        const file = join(currentRoot, args.entry)
+        const file = join(currentRootIfFresh(), args.entry)
         list = list.filter(a => a.file === file)
       }
       if (typeof args.origin === 'string' && args.origin) {
@@ -1760,7 +1802,7 @@ export function apply(ctx, config = {}) {
         ].filter(Boolean).join('\n')).join('\n') }],
     },
     async execute(args) {
-      const data = await getPosture(currentRoot)
+      const data = await getPosture(currentRootIfFresh())
       const limit = Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), 1000) : 100
       let list = data.defects
       if (args.quadrant) list = list.filter(d => d.probe.quadrant === args.quadrant)
@@ -1811,7 +1853,7 @@ export function apply(ctx, config = {}) {
       ].join('\n') }],
     },
     async execute(args) {
-      const data = await getPosture(currentRoot, args.refresh === true)
+      const data = await getPosture(currentRootIfFresh(), args.refresh === true)
       return {
         scannedAt: data.scannedAt,
         totals: data.totals,
@@ -1866,7 +1908,7 @@ export function apply(ctx, config = {}) {
       ].join('\n') }],
     },
     async execute(args) {
-      const g = await getGraph(currentRoot, loadBaseline(), {
+      const g = await getGraph(currentRootIfFresh(), loadBaseline(), {
         domain: args.domain || '',
         maxNodes: args.maxNodes || 0,
         scope: args.scope || 'knowledge',
@@ -1924,7 +1966,7 @@ export function apply(ctx, config = {}) {
       render: (_a, value) => [{ type: 'text', text: value.notes.length === 0 ? '(暂无记忆笔记)' : value.notes.map(n => `- [${n.type}·${n.status}] ${n.title} — ${String(n.text).replace(/\s+/g, ' ').trim().slice(0, 60)}`).join('\n') }],
     },
     async execute(args) {
-      const notes = listNotes(currentRoot, { type: args.type, status: args.status, query: args.query })
+      const notes = listNotes(currentRootIfFresh(), { type: args.type, status: args.status, query: args.query })
       return { notes }
     },
   }
@@ -1947,7 +1989,7 @@ export function apply(ctx, config = {}) {
       ].join('\n') }],
     },
     async execute(args) {
-      const note = getNote(currentRoot, args.id)
+      const note = getNote(currentRootIfFresh(), args.id)
       if (!note) throw new Error(`memory note "${args.id}" not found`)
       return { note }
     },
@@ -1981,8 +2023,8 @@ export function apply(ctx, config = {}) {
       ].join('\n') }],
     },
     async execute(args) {
-      const note = writeNote(currentRoot, args)
-      const injected = buildInjected(listNotes(currentRoot))
+      const note = writeNote(currentRootIfFresh(), args)
+      const injected = buildInjected(listNotes(currentRootIfFresh()))
       return { note, injected: injected.included.includes(note.id) }
     },
   }
@@ -1996,7 +2038,7 @@ export function apply(ctx, config = {}) {
       render: (_a, value) => [{ type: 'text', text: value.text || '(注入层为空)' }],
     },
     async execute() {
-      const idx = buildInjected(listNotes(currentRoot))
+      const idx = buildInjected(listNotes(currentRootIfFresh()))
       return { text: idx.text, total: idx.total, lines: idx.lines, truncated: idx.truncated }
     },
   }
@@ -2033,7 +2075,7 @@ export function apply(ctx, config = {}) {
     },
     async execute(args) {
       const job = await dream({
-        library: currentRoot,
+        library: currentRootIfFresh(),
         transcripts: args.transcripts !== false,
         maxSessions: args.maxSessions,
       })
@@ -2061,7 +2103,7 @@ export function apply(ctx, config = {}) {
       ].join('\n') }],
     },
     async execute(args) {
-      const res = await acceptDream(args.jobId, args.opIds || null, currentRoot)
+      const res = await acceptDream(args.jobId, args.opIds || null, currentRootIfFresh())
       return { applied: res.applied }
     },
   }
@@ -2129,19 +2171,19 @@ export function apply(ctx, config = {}) {
           }
           currentRoot = newRoot
           const persisted = persistRoot(newRoot)
-          return sendJson(res, 200, { root: currentRoot, defaultRoot, persisted })
+          return sendJson(res, 200, { root: currentRootIfFresh(), defaultRoot, persisted })
         }
-        return sendJson(res, 200, { root: currentRoot, defaultRoot })
+        return sendJson(res, 200, { root: currentRootIfFresh(), defaultRoot })
       }
       case 'kb':
-        return sendJson(res, 200, await scanTopLevel(currentRoot))
+        return sendJson(res, 200, await scanTopLevel(currentRootIfFresh()))
       case 'children': {
         const relPath = url.searchParams.get('path') || '__root__'
-        return sendJson(res, 200, await listChildren(currentRoot, relPath))
+        return sendJson(res, 200, await listChildren(currentRootIfFresh(), relPath))
       }
       case 'entry': {
         const id = url.searchParams.get('id') || ''
-        const entry = await readEntry(currentRoot, id)
+        const entry = await readEntry(currentRootIfFresh(), id)
         if (!entry) return sendJson(res, 404, { error: 'entry not found' })
         return sendJson(res, 200, entry)
       }
@@ -2149,7 +2191,7 @@ export function apply(ctx, config = {}) {
         const q = (url.searchParams.get('q') || '').trim()
         const domain = url.searchParams.get('domain') || ''
         if (q === '') return sendJson(res, 200, { entries: [] })
-        const domains = await scanFlatDomains(currentRoot, domain)
+        const domains = await scanFlatDomains(currentRootIfFresh(), domain)
         const result = []
         for (const d of domains) {
           for (const e of d.entries) {
@@ -2159,11 +2201,11 @@ export function apply(ctx, config = {}) {
         return sendJson(res, 200, { entries: result.slice(0, 200) })
       }
       case 'changed': {
-        const gitMap = await gitStatusMap(currentRoot)
+        const gitMap = await gitStatusMap(currentRootIfFresh())
         const entries = []
         for (const [relPath, code] of gitMap) {
           if (!isSupported(relPath)) continue
-          const s = await buildFileSummary(join(currentRoot, relPath), currentRoot, gitMap)
+          const s = await buildFileSummary(join(currentRootIfFresh(), relPath), currentRootIfFresh(), gitMap)
           if (s) entries.push(s)
         }
         entries.sort((a, b) => a.id.localeCompare(b.id))
@@ -2172,7 +2214,7 @@ export function apply(ctx, config = {}) {
       case 'posture': {
         const force = method === 'POST' || url.searchParams.get('refresh') === '1'
         try {
-          const data = await getPosture(currentRoot, force)
+          const data = await getPosture(currentRootIfFresh(), force)
           const limit = Number(url.searchParams.get('limit') || 0)
           const payload = limit > 0 ? { ...data, defects: data.defects.slice(0, limit) } : data
           return sendJson(res, 200, payload)
@@ -2225,7 +2267,7 @@ export function apply(ctx, config = {}) {
       }
       case 'graph': {
         const url2 = new URL(req.url || '/', 'http://localhost')
-        const g = await getGraph(currentRoot, loadBaseline(), {
+        const g = await getGraph(currentRootIfFresh(), loadBaseline(), {
           domain: url2.searchParams.get('domain') || '',
           maxNodes: url2.searchParams.get('maxNodes') || 0,
           scope: url2.searchParams.get('scope') || 'knowledge',
@@ -2233,11 +2275,11 @@ export function apply(ctx, config = {}) {
         })
         const view = url2.searchParams.get('view')
         if (view === 'canvas') {
-          const canvas = buildCanvas(g.graph, new Map(Object.entries(g.positions)), currentRoot)
-          return sendJson(res, 200, { canvas, root: currentRoot })
+          const canvas = buildCanvas(g.graph, new Map(Object.entries(g.positions)), currentRootIfFresh())
+          return sendJson(res, 200, { canvas, root: currentRootIfFresh() })
         }
         return sendJson(res, 200, {
-          root: currentRoot,
+          root: currentRootIfFresh(),
           domain: g.domain,
           stats: g.graph.stats,
           nodes: g.graph.nodes,
@@ -2252,7 +2294,7 @@ export function apply(ctx, config = {}) {
       }
       case 'inspect': {
         if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
-        return sendJson(res, 200, await inspectLibrary(currentRoot))
+        return sendJson(res, 200, await inspectLibrary(currentRootIfFresh()))
       }
       case 'annotations': {
         if (method === 'POST') {
@@ -2262,7 +2304,7 @@ export function apply(ctx, config = {}) {
           const quote = typeof body.quote === 'string' ? body.quote.trim() : ''
           const comment = typeof body.comment === 'string' ? body.comment.trim() : ''
           if (!entryId || !quote) return sendJson(res, 400, { error: 'id and quote are required' })
-          const file = join(currentRoot, entryId)
+          const file = join(currentRootIfFresh(), entryId)
           const data = loadAnnotations()
           const ann = { id: randomUUID(), file, quote, comment, origin: 'human', createdAt: new Date().toISOString() }
           data.annotations.push(ann)
@@ -2277,17 +2319,17 @@ export function apply(ctx, config = {}) {
           return sendJson(res, 200, { ok: true })
         }
         const entryId = url.searchParams.get('entry') || ''
-        const file = join(currentRoot, entryId)
+        const file = join(currentRootIfFresh(), entryId)
         const data = loadAnnotations()
         return sendJson(res, 200, { annotations: data.annotations.filter(a => a.file === file) })
       }
       case 'memory': {
-        const notes = listNotes(currentRoot, { type: url.searchParams.get('type') || undefined, status: url.searchParams.get('status') || undefined, query: url.searchParams.get('q') || undefined })
+        const notes = listNotes(currentRootIfFresh(), { type: url.searchParams.get('type') || undefined, status: url.searchParams.get('status') || undefined, query: url.searchParams.get('q') || undefined })
         return sendJson(res, 200, { notes })
       }
       case 'memory-entry': {
         const id = url.searchParams.get('id') || ''
-        const note = getNote(currentRoot, id)
+        const note = getNote(currentRootIfFresh(), id)
         if (!note) return sendJson(res, 404, { error: 'memory note not found' })
         return sendJson(res, 200, { note })
       }
@@ -2296,7 +2338,7 @@ export function apply(ctx, config = {}) {
         const body = await readBody(req)
         if (!body) return sendJson(res, 400, { error: 'invalid JSON body' })
         try {
-          const note = writeNote(currentRoot, body)
+          const note = writeNote(currentRootIfFresh(), body)
           return sendJson(res, 200, { note })
         } catch (e) {
           return sendJson(res, 400, { error: String((e && e.message) ? e.message : e) })
@@ -2305,17 +2347,17 @@ export function apply(ctx, config = {}) {
       case 'memory-delete': {
         if (method !== 'DELETE') return sendJson(res, 405, { error: 'method not allowed' })
         const id = url.searchParams.get('id') || ''
-        return sendJson(res, 200, { ok: forgetNote(currentRoot, id) })
+        return sendJson(res, 200, { ok: forgetNote(currentRootIfFresh(), id) })
       }
       case 'memory-injected': {
-        const idx = buildInjected(listNotes(currentRoot))
+        const idx = buildInjected(listNotes(currentRootIfFresh()))
         return sendJson(res, 200, { text: idx.text, total: idx.total, lines: idx.lines, bytes: idx.bytes, truncated: idx.truncated })
       }
       case 'dream': {
         if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
         const body = await readBody(req)
         const job = await dream({
-          library: currentRoot,
+          library: currentRootIfFresh(),
           transcripts: !(body && body.transcripts === false),
           maxSessions: body && body.maxSessions,
         })
@@ -2329,7 +2371,7 @@ export function apply(ctx, config = {}) {
         if (method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
         const body = await readBody(req)
         if (!body || !body.jobId) return sendJson(res, 400, { error: 'jobId is required' })
-        const res2 = await acceptDream(body.jobId, Array.isArray(body.opIds) ? body.opIds : null, currentRoot)
+        const res2 = await acceptDream(body.jobId, Array.isArray(body.opIds) ? body.opIds : null, currentRootIfFresh())
         return sendJson(res, 200, { applied: res2.applied })
       }
       case 'dream-discard': {
