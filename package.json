@@ -1,15 +1,15 @@
 {
   "name": "dsh-beach-terminal-kb",
-  "version": "0.1.0",
-  "private": true,
-  "description": "冥滩终端 · 知识库查看器 —— 死亡搁浅 2 风格的本地知识库浏览/检索面板（DSH Web 插件）",
+  "version": "0.4.1",
+  "description": "Knowledge-base viewer for DeepSeek Harness: browse a folder tree of notes, fuzzy-search, highlight and comment on passages, draw an Obsidian-style knowledge graph, trace LLM-wiki source-to-page associations, and open a defect-posture view that deep-scans the library and buckets each verified defect by whether your rectification probe ever looked at it.",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./icon.png": "./icon.png"
   },
   "files": [
     "index.js",
@@ -22,6 +22,7 @@
     "locale/*.json",
     "docs",
     "icon.svg",
+    "icon.png",
     "GLOSSARY.md"
   ],
   "dsh": {

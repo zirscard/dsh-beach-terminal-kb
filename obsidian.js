@@ -27,25 +27,33 @@ const REGISTRY_TTL = 12 * 60 * 60 * 1000
 /** 清单下载超时（3.6MB；受限网络下可能很慢，但不该无限等）。 */
 const REGISTRY_TIMEOUT = 120000
 
-let registryCache = { at: 0, list: null }
+// 内存缓存的键必须含 stateDir —— 不同 stateDir 是不同的缓存空间，
+// 否则 A 目录的清单会漏给 B 目录（连测试都测不出来：第二次调用根本不走下载）。
+let registryCache = { key: null, at: 0, list: null }
 
 /** 缓存文件位置（与其它运行期状态同目录，可被 BTBK_STATE_DIR 重定向）。 */
 function registryCacheFile(stateDir) {
   return join(stateDir, '.kb-obsidian-registry.json')
 }
 
-/** 取社区插件清单（带本地缓存）。 */
-export async function getRegistry(stateDir, fetchImpl = fetch) {
+/**
+ * 取社区插件清单（带本地缓存）。
+ * @param opts { forceRefresh } 强制重新下载（测试下载路径用）
+ */
+export async function getRegistry(stateDir, fetchImpl = fetch, opts = {}) {
   const cacheFile = registryCacheFile(stateDir)
+  const key = stateDir + '|' + String(fetchImpl)
   const now = Date.now()
-  if (registryCache.list && now - registryCache.at < REGISTRY_TTL) return registryCache.list
-  try {
-    const raw = JSON.parse(await readFile(cacheFile, 'utf8'))
-    if (raw && Array.isArray(raw.list) && now - raw.at < REGISTRY_TTL) {
-      registryCache = { at: raw.at, list: raw.list }
-      return raw.list
-    }
-  } catch { /* 没有缓存或坏了 ⇒ 重新取 */ }
+  if (!opts.forceRefresh) {
+    if (registryCache.key === key && registryCache.list && now - registryCache.at < REGISTRY_TTL) return registryCache.list
+    try {
+      const raw = JSON.parse(await readFile(cacheFile, 'utf8'))
+      if (raw && Array.isArray(raw.list) && now - raw.at < REGISTRY_TTL) {
+        registryCache = { key, at: raw.at, list: raw.list }
+        return raw.list
+      }
+    } catch { /* 没有缓存或坏了 ⇒ 重新取 */ }
+  }
 
   // 下载社区插件清单：3.6MB / 1.1 万条，网络慢时可能几分钟 ⇒ 必须带超时，
   // 且必须校验完整性（实测：受限网络下一次 curl 16 分钟只拿到 64KB 的残缺文件，
@@ -64,7 +72,7 @@ export async function getRegistry(stateDir, fetchImpl = fetch) {
   if (list.length < 1000) {
     throw new Error(`社区插件清单只有 ${list.length} 条（正常应在上万条）⇒ 下载不完整，请重试`)
   }
-  registryCache = { at: now, list }
+  registryCache = { key, at: now, list }
   try {
     await mkdir(stateDir, { recursive: true })
     await writeFile(cacheFile, JSON.stringify({ at: now, list }), 'utf8')

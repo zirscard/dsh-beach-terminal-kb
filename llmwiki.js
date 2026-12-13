@@ -33,6 +33,14 @@ const RAW_RE = /^>\s*\*\*Raw:?\*\*:?\s*(.+)$|^\s*>\s*Raw\s*:\s*(.+)$/i
 const SOURCES_RE = /^>\s*\*\*Sources?:?\*\*:?\s*(.+)$|^\s*>\s*Sources?\s*:\s*(.+)$/i
 const UPDATED_RE = /^>\s*\*\*Updated:?\*\*:?\s*(.+)$|^\s*>\s*Updated\s*:\s*(.+)$/i
 
+/** 剥离围栏代码块（``` 与 ~~~）与行内代码 —— 里面的「标记」是示例，不是真标记。 */
+export function stripCode(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`\n]*`/g, '')
+}
+
 /** 从 blockquote 里取字段值。 */
 function field(text, re) {
   for (const line of text.split('\n')) {
@@ -48,9 +56,12 @@ function field(text, re) {
  */
 export function parseLlmWikiMeta(text) {
   if (!text) return null
-  const raw = field(text, RAW_RE)
-  const sources = field(text, SOURCES_RE)
-  const updated = field(text, UPDATED_RE)
+  // ⚠ 必须先剥离代码块：**文档里引用示例时会把标记抄在围栏里**，
+  //   不剥离就会把示例当成真的 wiki 页（实测：讲 LLM Wiki 的文档自己被认成了 wiki 页）。
+  const body = stripCode(text)
+  const raw = field(body, RAW_RE)
+  const sources = field(body, SOURCES_RE)
+  const updated = field(body, UPDATED_RE)
   // 三个标记一个都没有 ⇒ 不是 LLM Wiki 页（不硬套）
   if (!raw && !sources && !updated) return null
   let rawPath = null
@@ -67,7 +78,7 @@ export function parseLlmWikiMeta(text) {
 export function parseIndexEntries(text) {
   const out = []
   if (!text) return out
-  for (const line of text.split('\n')) {
+  for (const line of stripCode(text).split('\n')) {
     const t = line.trim()
     if (!t.startsWith('|')) continue
     // 跳过表头与分隔行
