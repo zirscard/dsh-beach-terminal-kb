@@ -80,6 +80,10 @@ _Avoid_: 忽略、过滤、白名单
 正文无法被选中时的兜底标注方式：手写引文与评论，走与「高亮并评论」相同的落库路径。
 _Avoid_: 补充输入、替代标注
 
+**加载门禁**（Load gate）:
+宿主激活插件时对工具的校验。output.schema 必须落在 DSH 支持的 JSON Schema 子集内（additionalProperties 只能是布尔），且 output 必须同时给 schema 与 render。任一不过 ⇒ 插件 fiber failed ⇒ 面板不出现。
+_Avoid_: 激活检查、插件校验
+
 **知识图谱**（Knowledge graph）:
 把库画成关系图：节点=条目，边=**真实存在**的链接。与 Obsidian 口径对齐（只索引 Markdown 笔记、不索引点开头目录、两种链接语法都收、裸文件名走全库同名查找、frontmatter 只作属性不建边）。
 _Avoid_: 关系图、链接图、拓扑图

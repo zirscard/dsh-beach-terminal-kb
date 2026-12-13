@@ -65,6 +65,13 @@ UI 与 agent 工具（`kb_graph`）共用同一份数据。
 以及**扫描期间库变了多少**（逐条比对文件指纹的 added/removed/modified，不是数 IO 错误）。
 `concurrent=true` ⇒ 结果只是那一刻的快照，不应当作基线用。
 
+## 加载门禁
+
+宿主激活插件时校验工具：output.schema 必须是 DSH 支持的 JSON Schema 子集
+（`additionalProperties` 只能是布尔；关键字白名单 = type/oneOf/properties/required/
+additionalProperties/items/enum/const + description/title/default/examples），
+且 output 必须同时给 `{ schema, render }`。任一不过 ⇒ 插件 fiber failed ⇒ 面板不出现。
+
 ## 路由层
 
 Web 路由挂在宿主的**本地 web server**：`ctx.webServer.register({ kind: 'prefix', path: '/api/beach-terminal-kb/', handler(req, res) })`，

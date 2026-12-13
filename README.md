@@ -200,6 +200,30 @@ load(只读) → consolidate（合并重复 / 替换过期 / 立场反转）
   `snapshot.concurrent`（期间库在动 ⇒ 结果只是那一刻的快照）。
 - 面板上直接显示这条状态：**库静止** ⇒ 「可当基线」；**库在动** ⇒ 「只是那一刻的快照」。
 
+## 插件加载的两道门（易踩的坑）
+
+插件在**宿主激活时**会校验工具，任何一条不过 ⇒ 整个插件 `fiberPhase=failed` ⇒ **面板完全不出现**，
+而宿主只给一行 diagnostic（`plugin_manager list_plugins` 里能读到）。两条：
+
+1. **output.schema 必须落在 DSH 支持的 JSON Schema 子集内**：
+   约束关键字只有 `type / oneOf / properties / required / additionalProperties / items / enum / const`，
+   注解关键字只有 `description / title / default / examples`。
+   其中 **`additionalProperties` 只能是布尔** —— 想表达「map 的值是整数」要写进 `description`，
+   写 `additionalProperties: { type: 'integer' }` 会被拒。
+2. **每个工具的 `output` 必须同时给 `schema` 与 `render`**（`presentationMeta` 可选）：
+   `output: { schema, render }`，缺 `render` 同样会让整个插件不加载。
+
+排查这类问题最快的一步：`plugin_manager list_plugins` 找 `fiberPhase: failed` 的条目，读它的 `diagnostic`。
+
+另外 `package.json` 的 `files` 必须覆盖所有被相对 `import` 的模块 ——
+本地用软链开发看不出来，只在**发布包**里炸（`ERR_MODULE_NOT_FOUND`）。
+工作区的 `scripts/check_bundle_files.py` 是这条的门禁。
+
+## 库源变更会即时生效
+
+库源写在 `.kb-source.json`。插件会记住该文件的指纹，**变了就自动重读** ——
+手工编辑、或另一个会话改了，运行中的宿主都会跟上，不必重启。
+
 ## 路由挂载（易踩的坑）
 
 插件的 Web 路由挂在**宿主的本地 web server** 上（`ctx.webServer.register({ kind: 'prefix', path, handler })`），
