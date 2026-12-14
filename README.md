@@ -265,6 +265,18 @@ wiki/   LLM 维护的知识页（按 topic 分子目录）+ index.md + log.md
 库源写在 `.kb-source.json`。插件会记住该文件的指纹，**变了就自动重读** ——
 手工编辑、或另一个会话改了，运行中的宿主都会跟上，不必重启。
 
+## 路由准入
+
+路由显式声明 `auth: 'required'`（`webServer.register({ kind, path, auth, handler })`）——
+由 DSH 宿主的 `webserver/authorize` 钩子做准入（connection 层的受信 Host 检查 + 身份认证），
+不是「谁能打到端口谁就能读你的库」。
+
+`package.json` 的 `engines.dsh` 限定为 `>=0.2.3` —— 原生路由鉴权从该版本起提供。
+（DSH 的版本匹配开启 `includePrerelease`，所以 `>=0.2.3` 也接受 `0.3.0-rc.2` 这类预发布版。）
+
+⚠ 不写 `auth` 在 0.3.x 也是默认 `required`，但显式声明让意图可见、也钉住语义；
+老版本（< 0.2.3）没有这个机制 ⇒ 用 `engines.dsh` 挡住，别让「以为有鉴权」的误会上线。
+
 ## 路由挂载（易踩的坑）
 
 插件的 Web 路由挂在**宿主的本地 web server** 上（`ctx.webServer.register({ kind: 'prefix', path, handler })`），

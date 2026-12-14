@@ -86,6 +86,10 @@ Karpathy 提出的知识组织模式：LLM 持续维护一份编译出来的 wik
 关联记在知识页顶部的 `> Raw:` / `> Sources:` / `> Updated:` 标记里。
 _Avoid_: 知识图谱（那是本插件的视图，不是这个模式）
 
+**路由准入**（Route admission）:
+`webServer.register` 路由上的 `auth: 'required'` 声明。准入由宿主 `webserver/authorize` 钩子完成（受信 Host 检查 + 身份认证），不是「能打到端口就能读库」。配套 `engines.dsh >= 0.2.3`（原生路由鉴权从该版本起）。
+_Avoid_: 鉴权、权限、认证
+
 **加载门禁**（Load gate）:
 宿主激活插件时对工具的校验。output.schema 必须落在 DSH 支持的 JSON Schema 子集内（additionalProperties 只能是布尔），且 output 必须同时给 schema 与 render。任一不过 ⇒ 插件 fiber failed ⇒ 面板不出现。
 _Avoid_: 激活检查、插件校验

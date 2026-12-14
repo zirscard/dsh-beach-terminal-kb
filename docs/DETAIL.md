@@ -88,6 +88,12 @@ index 页是「表格第一列为条目链接」的 markdown 表。产出「源 
 additionalProperties/items/enum/const + description/title/default/examples），
 且 output 必须同时给 `{ schema, render }`。任一不过 ⇒ 插件 fiber failed ⇒ 面板不出现。
 
+## 路由准入
+
+`webServer.register` 的路由显式声明 `auth: 'required'`，准入由宿主 `webserver/authorize` 钩子完成
+（受信 Host 检查 + 身份认证）。`package.json` 的 `engines.dsh` 限定 `>=0.2.3`：
+原生路由鉴权从该版本起提供（版本匹配开 includePrerelease，预发布版也接受）。
+
 ## 路由层
 
 Web 路由挂在宿主的**本地 web server**：`ctx.webServer.register({ kind: 'prefix', path: '/api/beach-terminal-kb/', handler(req, res) })`，

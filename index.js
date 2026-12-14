@@ -2611,6 +2611,10 @@ export function apply(ctx, config = {}) {
       const dispose = webCtx.webServer.register({
         kind: 'prefix',
         path: ROUTE_PREFIX,
+        // 路由准入：显式要求 DSH 宿主的鉴权（webserver/authorize 钩子 ⇒ connection 的准入层）。
+        // 不写也是 "required"（0.3.x 的默认值），但显式声明让意图可见、也钉住语义；
+        // 配套 package.json 的 engines.dsh >= 0.2.3（原生路由鉴权从该版本起提供）。
+        auth: 'required',
         async handler(req, res) {
           const method = req.method || 'GET'
           const url = new URL(req.url || '/', 'http://localhost')
