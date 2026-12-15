@@ -1,6 +1,6 @@
 {
   "name": "dsh-beach-terminal-kb",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Knowledge-base viewer for DeepSeek Harness: browse a folder tree of notes, fuzzy-search, highlight and comment on passages, draw an Obsidian-style knowledge graph, trace LLM-wiki source-to-page associations, and open a defect-posture view that deep-scans the library and buckets each verified defect by whether your rectification probe ever looked at it.",
   "license": "MIT",
   "type": "module",

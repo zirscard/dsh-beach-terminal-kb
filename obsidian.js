@@ -19,13 +19,76 @@
  */
 
 import { mkdir, readFile, writeFile, readdir, rm, stat, rename } from 'node:fs/promises'
-import { join, resolve, dirname } from 'node:path'
+import { join, resolve, dirname, sep } from 'node:path'
 
 const REGISTRY_URL = 'https://raw.githubusercontent.com/obsidianmd/obsidian-releases/master/community-plugins.json'
 /** 清单缓存有效期（12 小时）—— 少打 GitHub，避开速率限制。 */
 const REGISTRY_TTL = 12 * 60 * 60 * 1000
 /** 清单下载超时（3.6MB；受限网络下可能很慢，但不该无限等）。 */
 const REGISTRY_TIMEOUT = 120000
+
+/**
+ * Obsidian 插件 id 的合法形态（白名单）。
+ *
+ * 官方清单 11610 条实测：id 里只出现字母、数字、连字符与下划线
+ * （无点、无斜杠、无空格；少数带大写与下划线，如 `ObsidianAnkiSync`/`ai_llm`）。
+ *
+ * ⚠ 为什么要白名单而不是「过滤掉 ../」：
+ *   id 会直接拼进文件系统路径（`join(pluginsDir(vault), id)`），
+ *   而 id 来自 **agent 可控的入参**（工具参数 id / HTTP 的 ?id=）。
+ *   实测 `id='..'` 会删掉整个 `<vault>/.obsidian`（含所有设置与已装插件），
+ *   `id='../../../x'` 会删掉 vault **之外**的目录。
+ *   ⇒ 只允许「字母数字下划线连字符」这一种形态，穿越形态根本进不来。
+ */
+const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+
+/** 校验插件 id；不合法直接抛错。 */
+export function assertSafePluginId(id) {
+  const s = String(id == null ? '' : id).trim()
+  if (!s) throw new Error('插件 id 不能为空')
+  if (!PLUGIN_ID_RE.test(s)) {
+    throw new Error(`插件 id 不合法（只允许字母、数字、下划线、连字符）：${JSON.stringify(String(id))}`)
+  }
+  return s
+}
+
+/**
+ * 插件目录：解析后必须落在 `<vault>/.obsidian/plugins` 之内（第二道防线）。
+ * 第一道是 id 白名单；这里挡住「万一将来放宽了 id 规则」的后果。
+ */
+function pluginDirFor(vaultRoot, id) {
+  const base = resolve(pluginsDir(vaultRoot))
+  const dir = resolve(base, id)
+  if (dir !== base && !dir.startsWith(base + sep)) {
+    throw new Error(`插件目录越界（${dir} 不在 ${base} 之内）`)
+  }
+  return dir
+}
+
+/** vault 根必须是已存在的目录（挡住指向不存在路径 / 文件的写入）。 */
+async function assertVaultDir(vaultRoot) {
+  const v = resolve(String(vaultRoot || ''))
+  const st = await stat(v).catch(() => null)
+  if (!st || !st.isDirectory()) throw new Error(`vault 目录不存在或不是目录：${v}`)
+  return v
+}
+
+/**
+ * vault 根必须是**真的 Obsidian vault**（含 `.obsidian`）。
+ *
+ * ⚠ 为什么要这条：vault 参数是 agent 可控入参，而安装 = 把第三方代码写进磁盘。
+ *   实测传 `vault=<任意已存在目录>` 就能把 main.js 写进那个目录（并伪造一份 .obsidian）。
+ *   ⇒ 只有「真的是 vault 的目录」才允许安装/卸载；其余目录一律拒绝。
+ *   （只读的 listInstalled / search 不受此限 —— 读别人目录没什么危害。）
+ */
+export async function assertRealVault(vaultRoot) {
+  const v = await assertVaultDir(vaultRoot)
+  const st = await stat(join(v, '.obsidian')).catch(() => null)
+  if (!st || !st.isDirectory()) {
+    throw new Error(`${v} 不是 Obsidian vault（缺 .obsidian）⇒ 请用 vault 参数指定 vault 根`)
+  }
+  return v
+}
 
 // 内存缓存的键必须含 stateDir —— 不同 stateDir 是不同的缓存空间，
 // 否则 A 目录的清单会漏给 B 目录（连测试都测不出来：第二次调用根本不走下载）。
@@ -201,6 +264,13 @@ async function fetchPluginAssets(repo, fetchImpl = fetch) {
   if (!files['manifest.json']) {
     throw new Error(`拿不到 ${repo} 的 manifest.json（release 与 raw 都失败）${errors.length ? '：' + errors.join('；') : ''}`)
   }
+  // ⚠ 必须有 main.js：Obsidian 只加载 main.js。缺它 = 装了个加载不了的空壳，
+    //   而之前这里会「安装成功 + 还顺手写进启用清单」⇒ 用户拿到一个坏了的插件。
+  //   有些插件把构建产物放在 dist/，仓库根与 release 里都没有 main.js ⇒ 这类需要手动装，
+  //   明确报错比装个坏插件诚实。
+  if (!files['main.js']) {
+    throw new Error(`拿不到 ${repo} 的 main.js（release 与 raw 都失败）⇒ 该插件的发布物不是标准三件套，可能需要手动安装`)
+  }
   return files
 }
 
@@ -215,8 +285,9 @@ async function fetchPluginAssets(repo, fetchImpl = fetch) {
 export async function installPlugin(vaultRoot, entry, opts = {}) {
   const fetchImpl = opts.fetchImpl || fetch
   if (!entry || !entry.id || !entry.repo) throw new Error('插件条目不完整（缺 id 或 repo）')
-  const id = entry.id
-  const dir = join(pluginsDir(vaultRoot), id)
+  const id = assertSafePluginId(entry.id)
+  await assertRealVault(vaultRoot)
+  const dir = pluginDirFor(vaultRoot, id)
 
   const files = await fetchPluginAssets(entry.repo, fetchImpl)
 
@@ -276,9 +347,11 @@ export async function installPlugin(vaultRoot, entry, opts = {}) {
 
 /** 卸载一个已安装插件（只删自己的目录与清单条目）。 */
 export async function uninstallPlugin(vaultRoot, id, opts = {}) {
-  const dir = join(pluginsDir(vaultRoot), id)
+  await assertRealVault(vaultRoot)
+  const safeId = assertSafePluginId(id)
+  const dir = pluginDirFor(vaultRoot, safeId)
   const existed = await stat(dir).then(() => true).catch(() => false)
-  if (!existed) throw new Error(`插件 ${id} 未安装`)
+  if (!existed) throw new Error(`插件 ${safeId} 未安装`)
   if (opts.keepFiles) {
     throw new Error('为安全起见不支持仅停用：卸载会删除插件目录（Obsidian 的「停用」请在 Obsidian 里做）')
   }
@@ -288,12 +361,12 @@ export async function uninstallPlugin(vaultRoot, id, opts = {}) {
     const raw = JSON.parse(await readFile(communityFile(vaultRoot), 'utf8'))
     if (Array.isArray(raw)) enabled = raw
   } catch { enabled = [] }
-  const next = enabled.filter(x => x !== id)
+  const next = enabled.filter(x => x !== safeId)
   if (next.length !== enabled.length) {
     await mkdir(obsidianDir(vaultRoot), { recursive: true })
     await writeFile(communityFile(vaultRoot), JSON.stringify(next, null, 2) + '\n', 'utf8')
   }
-  return { id, removed: true, dir }
+  return { id: safeId, removed: true, dir }
 }
 
 /** 从给定路径往上找含 .obsidian 的目录 ⇒ 反推 vault 根。 */
