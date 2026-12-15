@@ -1,0 +1,19 @@
+{
+  "name": "dsh-beach-terminal-kb-test",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Regression suites for the beach-terminal-kb plugin (not shipped in the npm tarball).",
+  "scripts": {
+    "test": "node obsidian-suite.mjs && node dom-suite.mjs && node shadow-suite.mjs && node prefs-suite.mjs",
+    "test:obsidian": "node obsidian-suite.mjs",
+    "test:dom": "node dom-suite.mjs",
+    "test:shadow": "node shadow-suite.mjs",
+    "test:prefs": "node prefs-suite.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^26.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

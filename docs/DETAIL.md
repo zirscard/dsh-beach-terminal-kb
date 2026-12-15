@@ -81,6 +81,13 @@ index 页是「表格第一列为条目链接」的 markdown 表。产出「源 
 安全边界：只装清单内的插件；下载后核对 manifest 的 id 与清单一致（不一致拒绝）；
 覆盖安装先备份、失败回滚；卸载只删自己的目录与清单条目。
 
+**路径边界（v0.4.3 补）**：插件 id 会直接拼进文件路径，而 id 来自工具入参（agent 可控）⇒
+- `assertSafePluginId`：id 走白名单 `^[A-Za-z0-9][A-Za-z0-9_-]*$`
+  （官方清单 11610 条实测只含字母/数字/`-`/`_`，无点无斜杠 ⇒ 不会误拒）
+- `pluginDirFor`：解析后的目录必须落在 `<vault>/.obsidian/plugins/` 之内
+- `assertRealVault`：安装/卸载的 vault 根必须含 `.obsidian`（真 vault），挡住「往任意目录写第三方 JS」
+- 缺 `main.js` 的发布物拒绝安装（Obsidian 只加载 main.js；否则装出来是个加载不了的空壳还被启用）
+
 ## 加载门禁
 
 宿主激活插件时校验工具：output.schema 必须是 DSH 支持的 JSON Schema 子集
